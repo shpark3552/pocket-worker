@@ -84,11 +84,12 @@ internal fun Observation.safeEditorChrome() = (editorChrome() + panes).none(guar
 internal fun Observation.allowsPublishConfirmation(chrome: List<String> = editorChrome() + panes) = nodes.values.any(::isWritingField) ||
     composerSettings.count { marker -> chrome.any(marker::containsMatchIn) } >= 2
 
-// Editor content often mentions prices ("12,000원") without being a payment screen.
-// Only a real protected operation in the text, or a protected pane title, raises confirmation.
+// Editor content often mentions prices or other words ("12,000원", "삭제") without being a
+// payment screen. On a writing screen only a guarded phrase or a protected pane title raises
+// confirmation; anywhere else a protected label in the chrome still does.
 internal fun Observation.confirmPrompts(chrome: List<String> = editorChrome() + panes): Boolean =
-    ownerConfirmation || body.optBoolean("truncated") ||
-        panes.any(::protectedPane) || chrome.any(guardedContext::containsMatchIn)
+    ownerConfirmation || body.optBoolean("truncated") || panes.any(::protectedPane) ||
+        chrome.any(guardedContext::containsMatchIn) || (cursorBody == null && chrome.any { protectedPane(it) })
 
 internal fun AccessibilityNodeInfo.controlRisk(composer: Boolean, confirm: Boolean, rewardGroup: Boolean): ControlRisk? {
     val field = isInputField()
