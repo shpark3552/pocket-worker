@@ -27,7 +27,20 @@ android {
         buildConfigField("String", "FIXTURE_TARGET", "\"\"")
     }
 
+    val forkKeystore = System.getenv("FORK_KEYSTORE_PATH").orEmpty()
+    if (forkKeystore.isNotBlank()) {
+        signingConfigs {
+            create("fork") {
+                storeFile = file(forkKeystore)
+                storePassword = System.getenv("FORK_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("FORK_KEY_ALIAS")
+                keyPassword = System.getenv("FORK_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes.getByName("debug") {
+        if (forkKeystore.isNotBlank()) signingConfig = signingConfigs.getByName("fork")
         if (providers.gradleProperty("pocketWorkerInstrumentFixture").orNull == "true") {
             buildConfigField("String", "FIXTURE_TARGET", "\"dev.pocketworker.agent.test\"")
         }

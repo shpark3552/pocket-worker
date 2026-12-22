@@ -34,7 +34,17 @@ jobs:
           "$SDKMANAGER" "platforms;android-36.1" "build-tools;36.0.0"
       - name: Run unit tests and build debug APK
         working-directory: android-agent
-        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon --stacktrace
+        env:
+          FORK_KEYSTORE_B64: ${{ secrets.FORK_KEYSTORE_B64 }}
+          FORK_KEYSTORE_PASSWORD: ${{ secrets.FORK_KEYSTORE_PASSWORD }}
+          FORK_KEY_ALIAS: ${{ secrets.FORK_KEY_ALIAS }}
+          FORK_KEY_PASSWORD: ${{ secrets.FORK_KEY_PASSWORD }}
+        run: |
+          if [ -n "$FORK_KEYSTORE_B64" ]; then
+            printf '%s' "$FORK_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/fork-release.jks"
+            export FORK_KEYSTORE_PATH="$RUNNER_TEMP/fork-release.jks"
+          fi
+          ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon --stacktrace
       - name: Prepare release files
         run: |
           VERSION=$(grep -oP 'versionName = "\K[^"]+' android-agent/app/build.gradle.kts)
@@ -57,7 +67,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="v${{ env.VERSION }}"
+          NOTES="Fork build of shpark3552/pocket-worker (signed with the fork signing key). The official Change03 release has a different signing certificate, so uninstall the official Pocket Worker first, install this APK, then pair again with a fresh registration QR."
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Pocket Worker ${{ env.VERSION }} (fork)" --prerelease --notes "Fork build of shpark3552/pocket-worker. Debug-signed APK: uninstall the official Change03 Pocket Worker first, install this APK, then pair again with a fresh registration QR."
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Pocket Worker ${{ env.VERSION }} (fork)" --prerelease --notes "$NOTES"
+          else
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes "$NOTES"
           fi
           gh release upload "$TAG" "dist/pocket-worker-${{ env.VERSION }}.apk" "dist/SHA256SUMS.txt" --repo "$GITHUB_REPOSITORY" --clobber
