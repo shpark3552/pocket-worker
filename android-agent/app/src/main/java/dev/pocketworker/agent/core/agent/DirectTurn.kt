@@ -91,6 +91,16 @@ internal class DirectTurn(private val view: Observation, private val app: String
                 out.put("text",raw.getString("text"))
                 R.string.direct_body
             }
+            "DELETE_CHARS" -> {
+                require(cursorBodyOffered)
+                out.put("type", type).put("count", raw.getInt("count"))
+                R.string.direct_delete
+            }
+            "REPLACE_TEXT" -> {
+                require(cursorBodyOffered)
+                out.put("type", type).put("find", raw.getString("find")).put("replace", raw.getString("replace"))
+                R.string.direct_replace
+            }
             "CLICK", "TYPE" -> {
                 val id = raw.getString("nodeId")
                 require(inApp && controls[id]?.first == if (type=="TYPE") "field" else "tap")

@@ -295,4 +295,23 @@ test("cursor input requires a current in-app phone operator turn", async ()=>{
   assert.throws(()=>readTurn(view,now,now+60000,true,false));
   assert.throws(()=>readTurn({...view,inApp:false,currentApp:undefined},now,now+60000,true,true));
   assert.throws(()=>readTurn(view,now,now+60000,false,false));
+  const edited={...view,editText:true};
+  assert.equal(readTurn(edited,now,now+60000,true,true).editText,true);
+  assert.throws(()=>readTurn(edited,now,now+60000,true,false));
+  assert.throws(()=>readTurn(edited,now,now+60000,false,false));
+  assert.throws(()=>readTurn({...view,editText:false},now,now+60000,true,true));
+});
+
+test("cursor text edit actions are bounded", async ()=>{
+  const {readAction}=await import("../src/direct-control.js");
+  assert.deepEqual(readAction({type:"DELETE_CHARS",count:3}),{type:"DELETE_CHARS",count:3});
+  assert.deepEqual(readAction({type:"REPLACE_TEXT",find:"old",replace:"new"}),{type:"REPLACE_TEXT",find:"old",replace:"new"});
+  assert.deepEqual(readAction({type:"REPLACE_TEXT",find:"old",replace:""}),{type:"REPLACE_TEXT",find:"old",replace:""});
+  assert.throws(()=>readAction({type:"DELETE_CHARS",count:0}));
+  assert.throws(()=>readAction({type:"DELETE_CHARS",count:201}));
+  assert.throws(()=>readAction({type:"DELETE_CHARS",count:1.5}));
+  assert.throws(()=>readAction({type:"DELETE_CHARS",count:1,nodeId:"r.1"}));
+  assert.throws(()=>readAction({type:"REPLACE_TEXT",find:"",replace:"x"}));
+  assert.throws(()=>readAction({type:"REPLACE_TEXT",find:"x",replace:"y".repeat(2001)}));
+  assert.throws(()=>readAction({type:"REPLACE_TEXT",find:"x",replace:5}));
 });

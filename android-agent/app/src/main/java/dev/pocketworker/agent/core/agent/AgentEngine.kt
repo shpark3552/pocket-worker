@@ -119,6 +119,7 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
         if (pointer) screen.put("pointer",true)
         if (directSession && phoneOperator && command.optBoolean("supportsEditorTools") && screen.optBoolean("inApp")) {
             if (pointer && !screen.optBoolean("bodyInput")) screen.put("pointText",true)
+            if (screen.optBoolean("bodyInput")) screen.put("editText",true)
             if (service.canEnter(view)) screen.put("enterKey",true)
         }
         if (directRetryHint != null && command.optBoolean("supportsBodyRetry") && screen.optBoolean("bodyInput")) {
@@ -173,7 +174,7 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
         val raw = choice.getJSONObject("action")
         if (blockedPreview != null && raw.optString("type") !in setOf("REFRESH","DONE")) throw ScreenChanged()
         pictureTap = raw.optString("type") == "POINTER_TAP"
-        lastBodyTurn = view.id.takeIf { raw.optString("type") in setOf("TYPE_BODY","TYPE_AT_POINT") }
+        lastBodyTurn = view.id.takeIf { raw.optString("type") in setOf("TYPE_BODY","TYPE_AT_POINT","DELETE_CHARS","REPLACE_TEXT") }
         if (raw.optString("type")=="ENTER") {
             require(screen.optBoolean("enterKey"))
             return JSONObject().put("type","ENTER").put("display_status",t(R.string.direct_enter))
@@ -223,6 +224,9 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
             "ENTER" -> directSession && phoneOperator && keys==setOf("type")
             "TYPE_AT_POINT" -> point && text("text",2000) && keys==setOf("type","text","x","y","previewId")
             "TYPE_BODY" -> isDirect && phoneOperator && text("text",2000) && (keys==setOf("type","text") || point && keys==setOf("type","text","x","y","previewId"))
+            "DELETE_CHARS" -> isDirect && phoneOperator && keys == setOf("type", "count") && integer("count", 1..200)
+            "REPLACE_TEXT" -> isDirect && phoneOperator && keys == setOf("type", "find", "replace") && text("find", 200) &&
+                a.opt("replace") is String && a.getString("replace").length <= 2000
             "POINTER_TAP" -> point && keys==setOf("type","x","y","previewId")
             "TYPE" -> keys == setOf("type","text","nodeId") && text("text",8000) && text("nodeId",160)
             "SCROLL" -> keys == setOf("type","dir") && a.optString("dir") in listOf("UP","DOWN","LEFT","RIGHT")

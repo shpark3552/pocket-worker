@@ -331,6 +331,10 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
             if (!phoneOperator || o.cursorBody == null || o.operatorNeedsOwner(action, null)) throw ScreenChanged()
             return null
         }
+        if (type == "DELETE_CHARS" || type == "REPLACE_TEXT") {
+            if (!phoneOperator || o.cursorBody == null || o.operatorNeedsOwner(action, null)) throw ScreenChanged()
+            return null
+        }
         if (type !in setOf("CLICK", "TYPE", "BACK", "SCROLL")) return null
         val node = target(action, o)
         val selected = intendedNodeId(action, o)
@@ -546,6 +550,14 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
             "TYPE_BODY" -> {
                 if (!phoneOperator || Build.VERSION.SDK_INT < 33 || !currentView.sameCursorComposer(o, true)) changed()
                 enterCursorBody(currentView,live.getString("text"),live.takeIf { it.has("previewId") })
+            }
+            "DELETE_CHARS" -> {
+                if (!phoneOperator || Build.VERSION.SDK_INT < 33 || !currentView.sameCursorComposer(o, true)) changed()
+                editCursorBody(currentView, count = live.getInt("count"))
+            }
+            "REPLACE_TEXT" -> {
+                if (!phoneOperator || Build.VERSION.SDK_INT < 33 || !currentView.sameCursorComposer(o, true)) changed()
+                editCursorBody(currentView, find = live.getString("find"), replace = live.getString("replace"))
             }
             "TYPE" -> {
                 val requestedId=intendedNodeId(live,currentView) ?: changed()

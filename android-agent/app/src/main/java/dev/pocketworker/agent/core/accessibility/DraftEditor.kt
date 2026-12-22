@@ -84,8 +84,11 @@ internal fun Observation.safeEditorChrome() = (editorChrome() + panes).none(guar
 internal fun Observation.allowsPublishConfirmation(chrome: List<String> = editorChrome() + panes) = nodes.values.any(::isWritingField) ||
     composerSettings.count { marker -> chrome.any(marker::containsMatchIn) } >= 2
 
+// Editor content often mentions prices ("12,000원") without being a payment screen.
+// Only a real protected operation in the text, or a protected pane title, raises confirmation.
 internal fun Observation.confirmPrompts(chrome: List<String> = editorChrome() + panes): Boolean =
-    ownerConfirmation || body.optBoolean("truncated") || chrome.any { protectedPane(it) }
+    ownerConfirmation || body.optBoolean("truncated") ||
+        panes.any(::protectedPane) || chrome.any(guardedContext::containsMatchIn)
 
 internal fun AccessibilityNodeInfo.controlRisk(composer: Boolean, confirm: Boolean, rewardGroup: Boolean): ControlRisk? {
     val field = isInputField()
@@ -249,7 +252,7 @@ internal fun Observation.operatorNeedsOwner(action: JSONObject, label: String?):
     return when (action.getString("type")) {
         "POINTER_TAP" -> !bodyImeAllowed || body.optBoolean("truncated") && !body.optBoolean("previewChecked")
         "TYPE_AT_POINT", "ENTER" -> body.optBoolean("truncated") || !bodyImeAllowed
-        "TYPE_BODY" -> cursorBody == null
+        "TYPE_BODY", "DELETE_CHARS", "REPLACE_TEXT" -> cursorBody == null
         "TYPE" -> {
             val field = nodes[id] ?: return true
             if (id == bodyAnchor?.id) return false

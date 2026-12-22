@@ -114,6 +114,13 @@ class OwnerConfirmationTest {
             "클릭하고 클릭 15원 받기","15원 받기 클릭","클릭하고 100원 받기 클릭")) {
             assertTrue(row, verifiedRewardRow(row, emptyList()))
         }
+        for (label in listOf("클릭하고 15원 받기 N 클릭","N 클릭하고 5원 받기 N 클릭")) {
+            assertTrue(label, isRewardAction(label))
+            assertNull(label, buttonRisk(label, true))
+        }
+        for (label in listOf("클릭하고 150원 받기 N 클릭","결제하고 클릭하고 15원 받기 N 클릭","알림받기 클릭하고 15원 받기 N 클릭")) {
+            assertFalse(label, isRewardAction(label))
+        }
         assertTrue(verifiedRewardRow("클릭",listOf("클릭하고","15원 받기","클릭")))
         assertTrue(verifiedRewardRow("",listOf("클릭하고 15원 받기")))
         for (row in listOf("클릭하고 101원 받기 클릭","클릭하고 15원 받기 클릭 10원",

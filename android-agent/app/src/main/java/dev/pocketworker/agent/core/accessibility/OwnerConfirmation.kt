@@ -122,10 +122,14 @@ internal fun ordinaryNavigation(label: String?, resource: String?, bottom: Boole
     return dismissId.matches(id) || bottom && tabId.matches(id)
 }
 
+// A click-reward button can repeat the click cue on both sides ("클릭하고 15원 받기 N 클릭").
+private val clickRewardButton = Regex("""(?:$brand)?(?:[nⓃ]?클릭하고|[nⓃ]?클릭시|[nⓃ]?클릭하면|누르고|누르면|방문하고)[^0-9]{0,8}[+＋]?\d[\d,]*(?:원|p|포인트)(?:받기|적립(?:하기)?)(?:[nⓃ]?클릭)?""", RegexOption.IGNORE_CASE)
+
 internal fun isRewardAction(label: String): Boolean {
     if (label.length > 120) return false
     val compact = label.compact()
     if (rewardAction.matches(compact) || clickReward.matches(compact)) return true
+    if (clickRewardButton.matches(compact)) return clearRewardContext(label) && smallWonAmounts(compact).size == 1
     if (clickBadge.containsMatchIn(compact)) return clearRewardContext(label) && smallWonAmounts(compact).size == 1
     return compact.endsWith("혜택보기") && !conditions.containsMatchIn(compact) &&
         !protectedLabel(label) && !protectedLabel(compact)

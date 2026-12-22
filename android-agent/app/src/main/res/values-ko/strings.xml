@@ -413,4 +413,7 @@
     <string name="selected_same_buffer">제목과 선택한 줄에서 키보드가 같은 내용을 돌려줘 글을 보내지 않았어요. 현재 공기계 화면에서 본문 편집이 열렸는지 확인해 주세요.</string>
     <string name="direct_enter">현재 입력칸에 이동·검색 또는 Enter 키를 보냈어요.</string>
     <string name="tap_unconfirmed">터치 결과를 확인하지 못했어요. 다시 누르기 전에 공기계 화면을 확인하세요.</string>
+    <string name="direct_delete">본문 커서 앞의 글자를 지웁니다.</string>
+    <string name="direct_replace">본문 커서 앞의 문구를 바꿉니다.</string>
+    <string name="edit_not_found">커서 바로 앞에서 바꿀 문구를 찾지 못해 아무것도 바꾸지 않았어요. 바꿀 문구 맨 뒤에 커서를 놓고 다시 시도해 주세요.</string>
 </resources>

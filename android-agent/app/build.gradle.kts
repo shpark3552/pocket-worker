@@ -15,8 +15,8 @@ android {
         applicationId = "dev.pocketworker.agent"
         minSdk = 29
         targetSdk = 36
-        versionCode = 36
-        versionName = "0.1.0-beta.36"
+        versionCode = 37
+        versionName = "0.1.0-beta.37"
         val initialLanguage = providers.gradleProperty("pocketWorkerInitialLanguage").orElse("system").get()
         require(initialLanguage in setOf("system", "en")) { "pocketWorkerInitialLanguage must be system or en" }
         buildConfigField("String", "INITIAL_APP_LANGUAGE", "\"${initialLanguage}\"")

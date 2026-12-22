@@ -211,6 +211,33 @@ export function directControls(send,serverNow,readPreview) {
               act({type:turn.pointText?"TYPE_AT_POINT":"TYPE_BODY",text:value,...(selectedPoint||{})});
             });
           }
+          if(turn.editText) {
+            const box=group(text("Fix text at the cursor","커서 위치의 글 고치기"));
+            const note=document.createElement("p");
+            note.textContent=text("Tap the phone screen just after the text to change so the cursor sits there, then delete or replace. Only the text immediately before the cursor is changed.","바꿀 문구의 맨 뒤에 커서를 놓은 뒤(화면에서 그 줄을 탭) 지우거나 바꾸세요. 커서 바로 앞의 글자만 바뀝니다.");
+            box.append(note);
+            const countLabel=document.createElement("label"),count=document.createElement("input");
+            countLabel.textContent=text("Characters to delete (1–200)","지울 글자 수 (1~200)");
+            count.type="number";count.min="1";count.max="200";count.value="1";count.inputMode="numeric";
+            countLabel.append(count);box.append(countLabel);
+            button(text("Delete before cursor","커서 앞 N글자 지우기"),()=>{
+              const n=Math.floor(Number(count.value));
+              if(!Number.isFinite(n)||n<1||n>200){count.focus();return;}
+              act({type:"DELETE_CHARS",count:n});
+            },box);
+            const findLabel=document.createElement("label"),find=document.createElement("input");
+            findLabel.textContent=text("Text to find (right before the cursor)","찾을 문구 (커서 바로 앞)");
+            find.type="text";find.maxLength=200;
+            findLabel.append(find);box.append(findLabel);
+            const replaceLabel=document.createElement("label"),replace=document.createElement("input");
+            replaceLabel.textContent=text("Replace with (empty deletes it)","바꿀 문구 (비우면 삭제)");
+            replace.type="text";replace.maxLength=2000;
+            replaceLabel.append(replace);box.append(replaceLabel);
+            button(text("Find and replace","찾아 바꾸기"),()=>{
+              if(!find.value){find.focus();return;}
+              act({type:"REPLACE_TEXT",find:find.value,replace:replace.value});
+            },box);
+          }
           if(turn.enterKey)button(text("Send Enter / Go / Search","Enter · 이동 · 검색 보내기"),()=>act({type:"ENTER"}));
           const nav=group(text("Navigate","화면 이동"));
           for(const dir of ["UP","DOWN","LEFT","RIGHT"])button(text("Scroll "+dir.toLowerCase(),({UP:"위",DOWN:"아래",LEFT:"왼쪽",RIGHT:"오른쪽"})[dir]+"로 스크롤"),()=>act({type:"SCROLL",dir}),nav);

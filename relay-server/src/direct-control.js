@@ -15,13 +15,14 @@ const nodeId = value => {
 };
 
 export function readTurn(raw, now, deadline, phone=false, operator=false, editorTools=false) {
-  fields(raw,phone?["turnId","inApp","controls","text","currentApp","apps","bodyInput","retryBodyTurnId","inspectBodyTurnId","pointer","pointText","enterKey"]:["turnId","inApp","controls","text"]);
+  fields(raw,phone?["turnId","inApp","controls","text","currentApp","apps","bodyInput","editText","retryBodyTurnId","inspectBodyTurnId","pointer","pointText","enterKey"]:["turnId","inApp","controls","text"]);
   check(typeof raw.inApp==="boolean" && Array.isArray(raw.controls) && raw.controls.length<=32 &&
     Array.isArray(raw.text) && raw.text.length<=8,400,"INVALID_TURN");
   if (raw.pointer!==undefined) check(phone && operator && raw.inApp && raw.pointer===true,400,"INVALID_TURN");
   if (raw.pointText!==undefined) check(editorTools && raw.pointer===true && raw.pointText===true,400,"INVALID_TURN");
   if (raw.enterKey!==undefined) check(editorTools && phone && operator && raw.inApp && raw.enterKey===true,400,"INVALID_TURN");
   if (raw.bodyInput!==undefined) check(phone && operator && raw.inApp && raw.bodyInput===true,400,"INVALID_TURN");
+  if (raw.editText!==undefined) check(phone && operator && raw.inApp && raw.editText===true,400,"INVALID_TURN");
   if (raw.retryBodyTurnId!==undefined) check(raw.bodyInput===true && id(raw.retryBodyTurnId)!==raw.turnId,400,"INVALID_TURN");
   if (raw.inspectBodyTurnId!==undefined) check(raw.pointer===true && raw.retryBodyTurnId===undefined && id(raw.inspectBodyTurnId)!==raw.turnId,400,"INVALID_TURN");
   const controls=raw.controls.map(c=>{
@@ -35,10 +36,10 @@ export function readTurn(raw, now, deadline, phone=false, operator=false, editor
   if(phone)check(raw.inApp ? typeof raw.currentApp==="string" : raw.currentApp===undefined,400,"INVALID_TURN");
   if(raw.apps!==undefined)check(phone && !raw.inApp && Array.isArray(raw.apps) && raw.apps.length<=24,400,"INVALID_TURN");
   const apps=raw.apps?.map(name=>string(name,80));
-  return {turnId:id(raw.turnId),...(apps?{apps}:{}),inApp:raw.inApp,controls,text,...(raw.enterKey?{enterKey:true}:{}),...(raw.pointText?{pointText:true}:{}),...(raw.pointer?{pointer:true}:{}),...(raw.bodyInput?{bodyInput:true}:{}),...(raw.retryBodyTurnId?{retryBodyTurnId:raw.retryBodyTurnId}:{}),...(raw.inspectBodyTurnId?{inspectBodyTurnId:raw.inspectBodyTurnId}:{}),...(phone && raw.inApp?{currentApp:string(raw.currentApp,80)}:{}),expiresAt:deadline===null ? null : new Date(Math.min(now+180000,deadline)).toISOString()};
+  return {turnId:id(raw.turnId),...(apps?{apps}:{}),inApp:raw.inApp,controls,text,...(raw.enterKey?{enterKey:true}:{}),...(raw.pointText?{pointText:true}:{}),...(raw.pointer?{pointer:true}:{}),...(raw.bodyInput?{bodyInput:true}:{}),...(raw.editText?{editText:true}:{}),...(raw.retryBodyTurnId?{retryBodyTurnId:raw.retryBodyTurnId}:{}),...(raw.inspectBodyTurnId?{inspectBodyTurnId:raw.inspectBodyTurnId}:{}),...(phone && raw.inApp?{currentApp:string(raw.currentApp,80)}:{}),expiresAt:deadline===null ? null : new Date(Math.min(now+180000,deadline)).toISOString()};
 }
 
-function readAction(input) {
+export function readAction(input) {
   const type=input?.type;
   switch(type) {
     case "CLICK": fields(input,["type","nodeId"]); return {type,nodeId:nodeId(input.nodeId)};
@@ -54,6 +55,16 @@ function readAction(input) {
     }
     case "SCROLL":
       fields(input,["type","dir"]);check(["UP","DOWN","LEFT","RIGHT"].includes(input.dir),400,"INVALID_DIRECTION");return {type,dir:input.dir};
+    case "DELETE_CHARS":
+      fields(input,["type","count"]);
+      check(Number.isInteger(input.count) && input.count>=1 && input.count<=200,400,"INVALID_COUNT");
+      return {type,count:input.count};
+    case "REPLACE_TEXT": {
+      fields(input,["type","find","replace"]);
+      const find=string(input.find,200);
+      check(typeof input.replace==="string" && input.replace.length<=2000,400,"INVALID_TEXT");
+      return {type,find,replace:input.replace};
+    }
     case "OPEN_APP": fields(input,["type","name"]);return {type,name:string(input.name,80).trim()};
     case "ENTER": case "HOME": case "OPEN": case "BACK": case "REFRESH": fields(input,["type"]);return {type};
     case "DONE": fields(input,["type","result"]);return {type,result:string(input.result,500)};
@@ -87,11 +98,12 @@ export async function submitAction(relay,job,data,now) {
   if (action.type==="TYPE_AT_POINT") check(phone && job.operator && turn.pointText===true,409,"CONTROL_NOT_OFFERED");
   if (action.type==="ENTER") check(phone && job.operator && turn.enterKey===true,409,"CONTROL_NOT_OFFERED");
   if (action.type==="TYPE_BODY") check(phone && job.operator && turn.bodyInput===true,409,"CONTROL_NOT_OFFERED");
+  if (action.type==="DELETE_CHARS" || action.type==="REPLACE_TEXT") check(phone && job.operator && turn.editText===true,409,"CONTROL_NOT_OFFERED");
   if (action.nodeId) check(turn.controls.some(c=>c.id===action.nodeId && c.kind===(action.type==="TYPE"?"field":"tap")),409,"CONTROL_NOT_OFFERED");
   const ws=relay.socket(job.deviceId);
   const capabilities=ws?.deserializeAttachment();
   check(capabilities?.direct===true && (!phone || capabilities.phoneControl===true) && (!job.operator || capabilities.operator===true),409,"DIRECT_WORKER_UNAVAILABLE");
-  job.lastDirect={turnId,hash:actionHash,...(["TYPE_BODY","TYPE_AT_POINT"].includes(action.type)?{bodyInput:true}:{})};
+  job.lastDirect={turnId,hash:actionHash,...(["TYPE_BODY","TYPE_AT_POINT","DELETE_CHARS","REPLACE_TEXT"].includes(action.type)?{bodyInput:true}:{})};
   if (job.reviewer==="delegate") job.lastDirect.canRequestApproval=turn.inApp && ["CLICK","TYPE","SCROLL","BACK"].includes(action.type);
   if (action.type!=="REFRESH") delete job.checkLastAction;
   job.directInFlight=true;

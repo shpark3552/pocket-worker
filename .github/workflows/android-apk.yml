@@ -1,0 +1,63 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'android-agent/**'
+      - '.github/workflows/android-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+      - name: Install Android platform and build tools
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-36.1" "build-tools;36.0.0"
+      - name: Run unit tests and build debug APK
+        working-directory: android-agent
+        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon --stacktrace
+      - name: Prepare release files
+        run: |
+          VERSION=$(grep -oP 'versionName = "\K[^"]+' android-agent/app/build.gradle.kts)
+          APK=android-agent/app/build/outputs/apk/debug/app-debug.apk
+          test -f "$APK"
+          mkdir -p dist
+          cp "$APK" "dist/pocket-worker-$VERSION.apk"
+          (cd dist && sha256sum "pocket-worker-$VERSION.apk" > SHA256SUMS.txt)
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pocket-worker-${{ env.VERSION }}-apk
+          path: |
+            dist/pocket-worker-${{ env.VERSION }}.apk
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v${{ env.VERSION }}"
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Pocket Worker ${{ env.VERSION }} (fork)" --prerelease --notes "Fork build of shpark3552/pocket-worker. Debug-signed APK: uninstall the official Change03 Pocket Worker first, install this APK, then pair again with a fresh registration QR."
+          fi
+          gh release upload "$TAG" "dist/pocket-worker-${{ env.VERSION }}.apk" "dist/SHA256SUMS.txt" --repo "$GITHUB_REPOSITORY" --clobber
