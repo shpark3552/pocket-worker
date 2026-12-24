@@ -108,25 +108,23 @@ internal fun AccessibilityNodeInfo.controlRisk(composer: Boolean, confirm: Boole
 
 private val cancelWriting = Regex("""(?:글\s*)?작성\s*취소|cancel (?:writing|post|editing)|discard (?:draft|post)""", RegexOption.IGNORE_CASE)
 private val qualifiedTitle = Regex("""(?:document|blog|post|article|se)title(?:input|field|text)?""")
-internal data class CursorBody(val title: AccessibilityNodeInfo, val chrome: AccessibilityNodeInfo, val point: Point?)
+// When the title field is scrolled out of the tree the focused post body itself is the anchor.
+// titleVisible=false marks that case, so cursor edits no longer expect a title node.
+internal data class CursorBody(val title: AccessibilityNodeInfo, val chrome: AccessibilityNodeInfo, val point: Point?, val titleVisible: Boolean = true)
 
-internal fun Observation.findCursorBody(): CursorBody? {
-    if (!bodyImeAllowed || Build.VERSION.SDK_INT < 33 || !safeEditorChrome()) return null
-    val inputs = nodes.filterValues { it.isEnabled && it.isInputField() }
-    if (inputs.isEmpty()) {
-        val previous = previousCursorBody ?: return null
-        return previous.copy(point = null).takeIf {
-            previous.chrome != previous.title && nodes.values.any { node -> node.sameWritingControl(previous.chrome) }
-        }
-    }
-    val (titleId, title) = inputs.entries.singleOrNull { it.value.titleField() } ?: return null
-    if (pkg != "com.nhn.android.blog" && !qualifiedTitle.matches(editorKey(title.viewIdResourceName).lowercase(Locale.ROOT))) return null
-    val chrome = nodes.values.firstOrNull { node -> node.isEnabled && !node.isInputField() &&
+private fun Observation.writingChrome(): AccessibilityNodeInfo? = nodes.values.firstOrNull { node ->
+    node.isEnabled && !node.isInputField() &&
         listOf(node.text, node.contentDescription).any { value ->
             val label = value?.toString()?.buttonCaption().orEmpty()
             cancelWriting.matches(label) || isPublishLabel(label) || isDraftLabel(label)
         }
-    } ?: title.takeIf { pkg == "com.nhn.android.blog" && editorKey(it.viewIdResourceName).equals("documenttitle", ignoreCase = true) }
+}
+
+private fun Observation.titledCursorBody(inputs: Map<String, AccessibilityNodeInfo>): CursorBody? {
+    val (titleId, title) = inputs.entries.singleOrNull { it.value.titleField() } ?: return null
+    if (pkg != "com.nhn.android.blog" && !qualifiedTitle.matches(editorKey(title.viewIdResourceName).lowercase(Locale.ROOT))) return null
+    val chrome = writingChrome()
+        ?: title.takeIf { pkg == "com.nhn.android.blog" && editorKey(it.viewIdResourceName).equals("documenttitle", ignoreCase = true) }
         ?: return null
     val screen = body.optJSONArray("screenBounds") ?: return null
     val bounds = title.screenBounds()
@@ -143,15 +141,48 @@ internal fun Observation.findCursorBody(): CursorBody? {
     return CursorBody(title, chrome, y?.let { Point(x, it) })
 }
 
+// After tapping the post text the title field can leave the accessibility tree. The body is then
+// the only editable field; the writing chrome (cancel / publish) must still be on screen.
+private fun Observation.bodyCursorBody(inputs: Map<String, AccessibilityNodeInfo>): CursorBody? {
+    val body = inputs.entries.filter { (_, node) -> !node.titleField() && node.ordinaryBodyField() && !node.isPassword }
+        .singleOrNull()?.takeIf { (_, node) -> node.isEnabled }?.value ?: return null
+    val chrome = writingChrome()
+        ?: previousCursorBody?.chrome?.takeIf { old -> nodes.values.any { it.sameWritingControl(old) } }
+        ?: return null
+    return CursorBody(body, chrome, point = null, titleVisible = false)
+}
+
+internal fun Observation.findCursorBody(): CursorBody? {
+    if (!bodyImeAllowed || Build.VERSION.SDK_INT < 33 || !safeEditorChrome()) return null
+    val inputs = nodes.filterValues { it.isEnabled && it.isInputField() }
+    if (inputs.isEmpty()) {
+        val previous = previousCursorBody ?: return null
+        if (previous.chrome == previous.title || nodes.values.none { node -> node.sameWritingControl(previous.chrome) }) return null
+        val titleOnScreen = previous.titleVisible && nodes.values.any { it == previous.title }
+        return previous.copy(point = null, titleVisible = titleOnScreen)
+    }
+    if (inputs.entries.singleOrNull { it.value.titleField() } != null) titledCursorBody(inputs)?.let { return it }
+    return bodyCursorBody(inputs)
+}
+
 private fun AccessibilityNodeInfo.sameWritingControl(other: AccessibilityNodeInfo) = this == other &&
     text?.toString() == other.text?.toString() && contentDescription?.toString() == other.contentDescription?.toString()
 
 internal fun Observation.sameCursorComposer(source: Observation, requireTitle: Boolean): Boolean {
     val original = source.cursorBody ?: return false
-    if (pkg != source.pkg || window != source.window || !bodyImeAllowed || !safeEditorChrome() ||
-        nodes.values.none { it.sameWritingControl(original.chrome) }) return false
+    if (pkg != source.pkg || window != source.window || !bodyImeAllowed || !safeEditorChrome()) return false
+    if (!original.titleVisible) {
+        val current = cursorBody ?: return false
+        return !current.titleVisible && current.title == original.title
+    }
+    if (nodes.values.none { it.sameWritingControl(original.chrome) }) return false
     val titles = nodes.values.filter { it.isInputField() && it.titleField() }
-    if (titles.isEmpty()) return original.chrome != original.title && (!requireTitle || cursorBody?.title == original.title)
+    if (titles.isEmpty()) {
+        if (original.chrome == original.title) return false
+        if (!requireTitle) return true
+        val current = cursorBody ?: return false
+        return current.title == original.title || (!current.titleVisible && current.chrome == original.chrome)
+    }
     return titles.size == 1 && titles.first() == original.title && titles.first().text?.toString() == original.title.text?.toString()
 }
 
@@ -245,14 +276,33 @@ internal fun Observation.recoverableClickBlock(action: JSONObject): PointerBlock
     return PointerBlocked(risk, node.className?.toString().orEmpty(), bounds, live = true, stopOnLive = false)
 }
 
+private fun Observation.blogContentScreen(): Boolean {
+    if (pkg != BLOG_APP_PACKAGE) return false
+    val guarded = (editorChrome() + panes).any(guardedContext::containsMatchIn)
+    val controls = nodes.values.filter { it.isClickable && !it.isInputField() }.flatMap { node ->
+        listOfNotNull(node.text?.toString(), node.contentDescription?.toString())
+    }
+    val texts = nodes.values.flatMap { node ->
+        listOfNotNull(node.text?.toString(), node.contentDescription?.toString())
+    }
+    val content = texts.any { it.length >= 12 && isBlogContentLabel(it) }
+    return isBlogContentScreen(pkg, controls, guarded, content)
+}
+
 internal fun Observation.operatorNeedsOwner(action: JSONObject, label: String?): Boolean {
     if (pkg.isEmpty()) return true
     val chrome = editorChrome() + panes
-    if (chrome.any(guardedContext::containsMatchIn) || panes.any(::protectedPane)) return true
+    val guarded = chrome.any(guardedContext::containsMatchIn)
+    // The Naver Blog app lists post titles that can mention prices or words like 구매/삭제.
+    // Those cards are article content, so the whole-screen guard steps aside while no checkout or
+    // account control is on screen. A guarded payment/login phrase still blocks everything.
+    val blogContent = blogContentScreen()
+    if (guarded || (!blogContent && panes.any(::protectedPane))) return true
     val id = intendedNodeId(action, this)
     return when (action.getString("type")) {
         "POINTER_TAP" -> !bodyImeAllowed || body.optBoolean("truncated") && !body.optBoolean("previewChecked")
-        "TYPE_AT_POINT", "ENTER" -> body.optBoolean("truncated") || !bodyImeAllowed
+        "TYPE_AT_POINT" -> body.optBoolean("truncated") || !bodyImeAllowed
+        "ENTER" -> !bodyImeAllowed
         "TYPE_BODY", "DELETE_CHARS", "REPLACE_TEXT" -> cursorBody == null
         "TYPE" -> {
             val field = nodes[id] ?: return true
@@ -267,8 +317,10 @@ internal fun Observation.operatorNeedsOwner(action: JSONObject, label: String?):
             val selected = id?.let(::clickControl)
             if (caption.isBlank() || selected == null || selected.label != label) return true
             val reward = isRewardAction(caption)
+            val content = blogContent && isBlogContentLabel(caption)
             if (body.optBoolean("truncated") && !navigationLabel.matches(caption) && !dismissPopup(caption) &&
-                !isDraftLabel(caption) && !reward) return true
+                !isDraftLabel(caption) && !reward && !content) return true
+            if (content) return false
             buttonGuard(selected, chrome) != null
         }
         "BACK", "SCROLL" -> false

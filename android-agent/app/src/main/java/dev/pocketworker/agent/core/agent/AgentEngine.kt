@@ -119,7 +119,7 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
         if (pointer) screen.put("pointer",true)
         if (directSession && phoneOperator && command.optBoolean("supportsEditorTools") && screen.optBoolean("inApp")) {
             if (pointer && !screen.optBoolean("bodyInput")) screen.put("pointText",true)
-            if (screen.optBoolean("bodyInput")) screen.put("editText",true)
+            if (screen.optBoolean("bodyInput") || screen.optBoolean("editText")) screen.put("editText",true)
             if (service.canEnter(view)) screen.put("enterKey",true)
         }
         if (directRetryHint != null && command.optBoolean("supportsBodyRetry") && screen.optBoolean("bodyInput")) {

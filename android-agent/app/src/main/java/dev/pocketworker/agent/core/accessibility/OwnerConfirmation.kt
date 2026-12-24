@@ -23,6 +23,10 @@ private fun String.compact() = buttonCaption().lowercase().replace(spacing, "")
 internal const val MAX_OCR_CREDIT_WON = 100
 private val wonAmount = Regex("""\d[\d,.]*원""")
 private val clickBadge = Regex("""(?:[nⓃ])?클릭(?:하고|시|하면)?(?:클릭)?[+＋]?[1-9]\d{0,2}원(?:혜택보기|포인트받기|적립(?:하기)?|받기)?(?:클릭)?$""")
+// "클릭 15원 아이허브 혜택보기": the shop name can sit between the credit and the action link.
+private val clickRewardRow = Regex("""(?:[nⓃ]?클릭(?:하고|시|하면)?(?:클릭)?)[+＋]?[1-9]\d{0,2}원[^원]{0,40}?(?:혜택보기|보러가기|받기|적립(?:하기)?)$""")
+// "쇼핑라이브 5초 보면 +5원": watching a short clip for a few seconds earns a small free credit.
+private val watchReward = Regex("""(?:쇼핑라이브|라이브|영상|동영상|숏폼|클립|방송)?\d{1,3}초(?:보면|보고|시청(?:하면|하고)?|듣(?:으면|고)?)[+＋]?[1-9]\d{0,2}원(?:받기|적립(?:하기)?|지급|혜택보기)?$""")
 private val rewardPill = Regex("""(?:클릭하고|클릭시|클릭하면)?[+＋]?[1-9]\d{0,2}원(?:받기|적립(?:하기)?)클릭""")
 private val rewardCue = Regex("""혜택보기|포인트(?:받기|적립|모으기)|원적립""")
 private val benefitCue = Regex("""쿠폰|코인|보러가기|동전|[Ⓝ🪙]""", RegexOption.IGNORE_CASE)
@@ -81,7 +85,8 @@ internal fun verifiedRewardRow(visible: String, labels: List<String>, benefits: 
     val amounts = smallWonAmounts(pixels)
     val readable = smallWonAmounts(hints).distinct()
     if (amounts.size > 1 || readable.size > 1) return false
-    val card = benefits && (badgeLink || benefitCue.containsMatchIn(row) || "혜택보기" in row)
+    val card = benefits && (badgeLink || benefitCue.containsMatchIn(row) || "혜택보기" in row ||
+        clickRewardRow.containsMatchIn(pixels) || watchReward.containsMatchIn(pixels))
     if (card && (amounts + readable).distinct().size == 1) {
         if (amounts.isEmpty()) {
             val caption = percentage.replace(pixels,"")
@@ -95,7 +100,8 @@ internal fun verifiedRewardRow(visible: String, labels: List<String>, benefits: 
         return true
     }
     fun reward(text: String) = clickBadge.containsMatchIn(text) || rewardPill.matches(text) ||
-        rewardCue.containsMatchIn(text) || clickReward.matches(text)
+        rewardCue.containsMatchIn(text) || clickReward.matches(text) ||
+        clickRewardRow.containsMatchIn(text) || watchReward.containsMatchIn(text)
     if (amounts.isEmpty()) {
         if (readable.size != 1 || pixels.any(Char::isDigit)) return false
         fun creditWithAction(s: String) = clickBadge.containsMatchIn(s) || rewardPill.matches(s) || clickReward.matches(s)
@@ -131,6 +137,8 @@ internal fun isRewardAction(label: String): Boolean {
     if (rewardAction.matches(compact) || clickReward.matches(compact)) return true
     if (clickRewardButton.matches(compact)) return clearRewardContext(label) && smallWonAmounts(compact).size == 1
     if (clickBadge.containsMatchIn(compact)) return clearRewardContext(label) && smallWonAmounts(compact).size == 1
+    if (clickRewardRow.containsMatchIn(compact) || watchReward.containsMatchIn(compact))
+        return clearRewardContext(label) && smallWonAmounts(compact).size == 1
     return compact.endsWith("혜택보기") && !conditions.containsMatchIn(compact) &&
         !protectedLabel(label) && !protectedLabel(compact)
 }
@@ -169,6 +177,27 @@ internal fun isBenefitSurface(title: String) = title.length <= 80 &&
     (benefitSurface.matches(title.compact()) || isRewardAction(title))
 internal fun protectedPane(title: String) = protectedLabel(title) && !isRewardHeading(title) && !isRewardAction(title)
 internal fun protectedResource(name: String) = protectedLabel(name.replace('_', ' ').replace(payBrand, "NPay"))
+
+// The Naver Blog app lists post titles that can mention prices or words like 구매/삭제. Those cards
+// are article content, not a checkout. An execution button on the same screen keeps the guard on.
+internal const val BLOG_APP_PACKAGE = "com.nhn.android.blog"
+private val blogActionWord = """(?:(?:$brand|네이버)\s*)?(?:바로\s*)?(?:결제|구매|주문|송금|이체|충전|출금|입금|탈퇴|삭제|로그인|로그아웃|회원\s*가입|가입|본인\s*(?:확인|인증)|인증|권한\s*허용|승인|동의|신청|등록|구독|예약|포인트\s*사용|개인\s*정보|장바구니|구매\s*확정)"""
+private val executionButton = Regex("""$blogActionWord(?:하기|확인|완료|진행|취소|요청|담기)?$""", RegexOption.IGNORE_CASE)
+private val actionEnding = Regex("""$blogActionWord(?:하기|확인|완료|진행|취소|담기)?$""", RegexOption.IGNORE_CASE)
+internal fun isExecutionButton(label: String): Boolean {
+    val compact = label.buttonCaption().compact()
+    return compact.length <= 24 && executionButton.matches(compact)
+}
+internal fun isBlogContentLabel(label: String): Boolean {
+    val text = label.buttonCaption().trim()
+    if (text.isEmpty() || text.length > 140) return false
+    val compact = text.compact()
+    if (isExecutionButton(text)) return false
+    return !(compact.length <= 20 && actionEnding.containsMatchIn(compact))
+}
+internal fun isBlogContentScreen(pkg: String, labels: List<String>, guarded: Boolean,
+                                content: Boolean = labels.any { it.length >= 12 && isBlogContentLabel(it) }): Boolean =
+    pkg == BLOG_APP_PACKAGE && !guarded && labels.none(::isExecutionButton) && content
 
 internal enum class ControlRisk { OFFER, READOUT, AMOUNT, INCOMPLETE, PROMPT, PROTECTED }
 

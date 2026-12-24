@@ -18,44 +18,110 @@ internal val Observation.focusedEditor get() = nodes.values.singleOrNull { it.is
 private fun safeNavigationType(type: Int) = ordinaryTextType(type) || type and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_TEXT &&
     type and InputType.TYPE_MASK_VARIATION == InputType.TYPE_TEXT_VARIATION_URI
 
-internal fun AgentAccessibilityService.enterOffered(view: Observation): Boolean {
-    if (Build.VERSION.SDK_INT < 30 || view.operatorNeedsOwner(JSONObject().put("type","ENTER"),null)) return false
-    val field = view.focusedEditor ?: return false
-    if (!field.isInputField() || !field.isVisibleToUser || !safeNavigationType(field.inputType) && field.inputType != InputType.TYPE_NULL) return false
-    if (Build.VERSION.SDK_INT >= 33) {
-        val editor = inputMethod?.currentInputEditorInfo ?: return false
-        return editor.packageName == view.pkg && safeNavigationType(editor.inputType) && editor.actionLabel.isNullOrBlank() &&
-            (editor.imeOptions and EditorInfo.IME_MASK_ACTION in navigationActions ||
-                multilineTextType(editor.inputType) && editor.imeOptions and EditorInfo.IME_MASK_ACTION in plainEnter)
-    }
-    val action = field.actionList.singleOrNull { it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id } ?: return false
-    return Regex("go|search|done|enter|이동|검색|완료",RegexOption.IGNORE_CASE).matches(action.label?.toString().orEmpty())
-}
+private fun navigationVariation(type: Int) = type and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_TEXT &&
+    type and InputType.TYPE_MASK_VARIATION in setOf(InputType.TYPE_TEXT_VARIATION_URI, InputType.TYPE_TEXT_VARIATION_WEB_EDIT_TEXT)
 
 private val navigationActions = setOf(EditorInfo.IME_ACTION_GO, EditorInfo.IME_ACTION_SEARCH, EditorInfo.IME_ACTION_DONE, EditorInfo.IME_ACTION_NEXT)
 private val plainEnter = setOf(EditorInfo.IME_ACTION_NONE, EditorInfo.IME_ACTION_UNSPECIFIED)
+private const val PLAIN_ENTER = 0
 
-internal fun AgentAccessibilityService.sendEditorEnter(source: Observation) {
+// The enter action a bound keyboard editor accepts, or null when it is not a navigation field.
+private fun enterAction(info: EditorInfo): Int? {
+    if (!safeNavigationType(info.inputType) || !info.actionLabel.isNullOrBlank()) return null
+    val action = info.imeOptions and EditorInfo.IME_MASK_ACTION
+    return when {
+        action in navigationActions -> action
+        action in plainEnter && (multilineTextType(info.inputType) || navigationVariation(info.inputType)) -> PLAIN_ENTER
+        else -> null
+    }
+}
+
+private val enterActionLabel = Regex("go|search|done|next|enter|send|이동|검색|완료|보내기|다음", RegexOption.IGNORE_CASE)
+private fun nodeEnterAction(field: AccessibilityNodeInfo): AccessibilityNodeInfo.AccessibilityAction? =
+    field.actionList.singleOrNull { it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id }
+        ?.takeIf { enterActionLabel.matches(it.label?.toString().orEmpty()) }
+
+private val navigationCues = Regex("""url|urlbar|omnibox|location|address|query|search|검색|주소|찾기""", RegexOption.IGNORE_CASE)
+private fun navigationCue(field: AccessibilityNodeInfo): Boolean {
+    val values = listOf(field.viewIdResourceName?.substringAfterLast('/'), field.hintText?.toString(),
+        field.contentDescription?.toString(), field.text?.takeIf { field.isShowingHintText }?.toString())
+    return values.any { value -> value != null && navigationCues.containsMatchIn(value.replace(Regex("[_\\-]"), "")) }
+}
+
+// The focused editable field, or the single URL/search box on screen (for example Chrome's omnibox
+// after text was set on it, when the keyboard is not bound yet).
+internal fun Observation.enterField(): AccessibilityNodeInfo? {
+    val focused = nodes.values.singleOrNull { it.isFocused && it.isEnabled && !it.isPassword && it.isInputField() }
+    if (focused != null) return focused.takeIf { it.inputType == InputType.TYPE_NULL || safeNavigationType(it.inputType) }
+    return nodes.values.filter { node ->
+        node.isEnabled && node.isVisibleToUser && !node.isPassword && node.isInputField() &&
+            (safeNavigationType(node.inputType) || node.inputType == InputType.TYPE_NULL) &&
+            (navigationVariation(node.inputType) || navigationCue(node))
+    }.singleOrNull()
+}
+
+internal fun AgentAccessibilityService.enterOffered(view: Observation): Boolean {
+    if (Build.VERSION.SDK_INT < 30 || view.operatorNeedsOwner(JSONObject().put("type","ENTER"),null)) return false
+    if (Build.VERSION.SDK_INT >= 33) {
+        val editor = inputMethod?.currentInputEditorInfo?.takeIf { it.packageName == view.pkg }
+        if (editor != null && enterAction(editor) != null) return true
+    }
+    val field = view.enterField() ?: return false
+    if (nodeEnterAction(field) != null) return true
+    if (Build.VERSION.SDK_INT < 33) return false
+    // A URL/search box can be focused (or tapped) to bind the keyboard and then submit.
+    return navigationVariation(field.inputType) || navigationCue(field) || multilineTextType(field.inputType)
+}
+
+internal suspend fun AgentAccessibilityService.sendEditorEnter(source: Observation) {
     val fresh = observe()
-    if (Build.VERSION.SDK_INT < 30 || !enterOffered(fresh) || fresh.pkg != source.pkg || fresh.window != source.window ||
-        fresh.focusedEditor != source.focusedEditor) throw ManualAction(R.string.no_field)
-    val field = fresh.focusedEditor ?: throw ManualAction(R.string.no_field)
+    if (Build.VERSION.SDK_INT < 30 || !enterOffered(fresh) || fresh.pkg != source.pkg || fresh.window != source.window) throw ManualAction(R.string.no_field)
     val active = rootInActiveWindow ?: throw ScreenChanged()
-    if (active.windowId != fresh.window || active.packageName?.toString() != fresh.pkg || active.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) != field) throw ScreenChanged()
+    if (active.windowId != fresh.window || active.packageName?.toString() != fresh.pkg) throw ScreenChanged()
     if (Build.VERSION.SDK_INT < 33) {
-        if (!field.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) throw ManualAction(R.string.no_field)
+        val field = fresh.enterField() ?: throw ManualAction(R.string.no_field)
+        val enter = nodeEnterAction(field) ?: throw ManualAction(R.string.no_field)
+        if (!field.performAction(enter.id)) throw ManualAction(R.string.no_field)
         return
     }
-    val method = inputMethod ?: throw ManualAction(R.string.no_field)
-    val info = method.currentInputEditorInfo ?: throw ManualAction(R.string.no_field)
-    val connection = method.currentInputConnection ?: throw ManualAction(R.string.no_field)
-    val action = info.imeOptions and EditorInfo.IME_MASK_ACTION
-    if (info.packageName != fresh.pkg || !safeNavigationType(info.inputType) || !info.actionLabel.isNullOrBlank()) throw ScreenChanged()
-    if (action in navigationActions) connection.performEditorAction(action)
-    else if (action in plainEnter && multilineTextType(info.inputType)) {
-        connection.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN,KeyEvent.KEYCODE_ENTER))
-        connection.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP,KeyEvent.KEYCODE_ENTER))
-    } else throw ManualAction(R.string.no_field)
+    enableComposerIme(true)
+    suspend fun submitBound(timeout: Long): Boolean {
+        var chosen = -1
+        val bound = withTimeoutOrNull(timeout) {
+            while (true) {
+                val method = inputMethod
+                val info = method?.currentInputEditorInfo?.takeIf { it.packageName == fresh.pkg }
+                val action = info?.let(::enterAction) ?: -1
+                if (action >= 0 && method?.currentInputConnection != null) { chosen = action; break }
+                delay(80)
+            }
+            true
+        } == true
+        if (!bound || chosen < 0) return false
+        val connection = inputMethod?.currentInputConnection ?: return false
+        if (chosen == PLAIN_ENTER) {
+            connection.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+            connection.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+        } else connection.performEditorAction(chosen)
+        return true
+    }
+    if (submitBound(1)) return
+    val field = fresh.enterField() ?: throw ManualAction(R.string.no_field)
+    val id = fresh.nodes.entries.firstOrNull { it.value == field }?.key
+    field.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+    if (submitBound(600)) return
+    val enter = nodeEnterAction(field)
+    if (enter != null && field.refresh() && field.performAction(enter.id)) return
+    if (id != null) {
+        val bounds = field.screenBounds()
+        val point = Point(bounds.centerX(), bounds.centerY())
+        if (!bounds.isEmpty && fresh.clearPoint(id, point.x, point.y) && bodyPointVisible(fresh.window, point)) {
+            gesture(Path().apply { moveTo(point.x.toFloat(), point.y.toFloat()) }, 75)
+            if (submitBound(2000)) return
+            if (field.refresh() && nodeEnterAction(field)?.let { field.performAction(it.id) } == true) return
+        }
+    }
+    throw ManualAction(R.string.no_field)
 }
 
 @RequiresApi(33)

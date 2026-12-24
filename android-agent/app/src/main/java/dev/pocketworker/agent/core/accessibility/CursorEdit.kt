@@ -34,7 +34,11 @@ internal suspend fun AgentAccessibilityService.editCursorBody(
     activeBodyWindow = source.pkg to source.window
     try {
         val resources = packageManager.getResourcesForApplication(source.pkg)
-        val titleId = composer.title.viewIdResourceName
+        // The title field may have been scrolled out of the accessibility tree after the body was
+        // tapped. Only treat the composer anchor as a title field when it really is one on screen.
+        val titleOnScreen = composer.titleVisible && source.nodes.values.any { it == composer.title }
+        val anchor = composer.title.takeIf { titleOnScreen }
+        val titleId = anchor?.viewIdResourceName
 
         fun binding(beforeWrite: Boolean): Pair<EditorInfo, InputMethod.AccessibilityInputConnection>? {
             unlocked()
@@ -46,14 +50,18 @@ internal suspend fun AgentAccessibilityService.editCursorBody(
             if (editor.packageName != source.pkg) return null
             if (editor.inputType != InputType.TYPE_NULL && !ordinaryTextType(editor.inputType)) return null
             val fieldName = if (editor.fieldId > 0) runCatching { resources.getResourceName(editor.fieldId) }.getOrNull() else null
-            if (fieldName != null && fieldName == titleId) return null
+            if (titleId != null && fieldName == titleId) return null
             if (!ordinaryBodyMetadata(fieldName?.substringAfterLast('/')) || !ordinaryBodyMetadata(editor.fieldName) ||
                 !ordinaryBodyMetadata(editor.hintText)) return null
             val focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            if (focus?.isPassword == true || focus?.titleField() == true || focus == composer.title) return null
+            if (focus?.isPassword == true || focus?.titleField() == true) return null
+            if (anchor != null && focus == anchor) return null
             if (focus != null && focus.isInputField() && !focus.ordinaryBodyField()) return null
             val marked = focus != null && (focus.ordinaryBodyField() || focus.hasBodyLabel())
-            if (!marked && !multilineTextType(editor.inputType) && !namedBodyEditor(editor.hintText, fieldName)) return null
+            // With the title gone the composer anchor is the focused body field itself (or the same
+            // writing chrome; the keyboard metadata above already ruled out title, password and
+            // search/comment fields).
+            if (!marked && !multilineTextType(editor.inputType) && !namedBodyEditor(editor.hintText, fieldName) && titleOnScreen) return null
             return method.currentInputConnection?.let { editor to it }
         }
 
@@ -117,6 +125,7 @@ internal suspend fun AgentAccessibilityService.editCursorBody(
         val root = rootInActiveWindow ?: throw ScreenChanged()
         if (root.windowId != source.window || root.packageName?.toString() != source.pkg ||
             inputMethod?.currentInputEditorInfo !== editor) throw ScreenChanged()
+        if (anchor != null && root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.titleField() == true) throw ScreenChanged()
         connection.deleteSurroundingText(deleteCount, 0)
         var deleted = awaitDeletion(900)
         if (!deleted && !textMoved()) {

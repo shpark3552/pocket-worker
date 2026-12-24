@@ -80,6 +80,7 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
     private var phoneOperator = false
     private var scopedCommand: String? = null
     private var lastCursorBody: CursorBody? = null
+    private var rememberedCursorBody: CursorBody? = null
     @Volatile private var observedTarget: Pair<String,String>? = null
     private var previousApp: String? = null
     private var previousAt = 0L
@@ -149,7 +150,7 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
     override suspend fun selectPhoneApps(commandId: String, operator: Boolean) = withContext(Dispatchers.Main.immediate) {
         if (serviceInfo == null) throw ManualAction(R.string.enable_service)
         val installed = NamedApps.installed(this@AgentAccessibilityService, phone = true)
-        if (scopedCommand != commandId) { lastCursorBody = null; pointerFrame = null }
+        if (scopedCommand != commandId) { lastCursorBody = null; rememberedCursorBody = null; pointerFrame = null }
         scopedCommand = commandId
         phoneOperator = operator
         phoneScope = true
@@ -162,6 +163,7 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
             if (phoneScope) previousApp = null
             observedTarget = null
             lastCursorBody = null
+            rememberedCursorBody = null
             pointerFrame = null
             phoneOperator = false
             phoneScope = false
@@ -171,6 +173,7 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
     }
     fun endSession() {
         lastCursorBody = null
+        rememberedCursorBody = null
         workerDisplay.clear()
         phoneOperator = false
         phoneScope = false
@@ -234,7 +237,7 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
     @Synchronized override fun observe(): Observation {
         unlocked()
         if (Build.VERSION.SDK_INT >= 33) clearCache()
-        val previousBody = lastCursorBody
+        val previousBody = lastCursorBody ?: rememberedCursorBody
         lastCursorBody = null
         val root = rootInActiveWindow
         val pkg = root?.packageName?.toString().orEmpty()
@@ -308,6 +311,7 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
             if (directPhone) {
                 observed.previousCursorBody = previousBody?.takeIf { it.title.windowId == root.windowId && it.title.packageName?.toString() == pkg }
                 lastCursorBody = observed.cursorBody
+                if (lastCursorBody != null) rememberedCursorBody = lastCursorBody
                 enableComposerIme(activeBodyWindow == (pkg to root.windowId) || lastCursorBody != null || observed.bodyAnchor != null || observed.focusedEditor?.isInputField()==true)
             }
         }

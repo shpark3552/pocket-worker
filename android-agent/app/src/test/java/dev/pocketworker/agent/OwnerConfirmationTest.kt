@@ -11,6 +11,10 @@ import dev.pocketworker.agent.core.accessibility.ordinaryNavigation
 import dev.pocketworker.agent.core.accessibility.canCheckRewardPrompt
 import dev.pocketworker.agent.core.accessibility.hidePopup
 import dev.pocketworker.agent.core.accessibility.offerWarning
+import dev.pocketworker.agent.core.accessibility.isExecutionButton
+import dev.pocketworker.agent.core.accessibility.isBlogContentLabel
+import dev.pocketworker.agent.core.accessibility.isBlogContentScreen
+import dev.pocketworker.agent.core.accessibility.BLOG_APP_PACKAGE
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -225,5 +229,45 @@ class OwnerConfirmationTest {
             assertFalse(label, isRewardAction(label))
             assertTrue(label, needsOwnerForButton(label, confirm = false, rewardGroup = true))
         }
+    }
+
+    @Test fun smallFreeClickAndWatchCreditsAreRecognizedButPaymentsAreNot() {
+        for (label in listOf("클릭 15원 아이허브 혜택보기", "클릭 15원 · NOL 혜택보기", "N 클릭 15원 롯데마트 제타 혜택보기",
+            "클릭 100원 GS25 혜택보기", "쇼핑라이브 5초 보면 +5원", "5초 보면 5원", "쇼핑 라이브 10초 보면 100원 혜택보기",
+            "영상 10초 시청하고 5원 받기")) {
+            assertTrue(label, isRewardAction(label))
+            assertNull(label, buttonRisk(label, true))
+        }
+        for (label in listOf("클릭 15원 결제하기", "클릭 15원 구매 혜택보기", "클릭 15원 송금 혜택보기", "클릭 150원 아이허브 혜택보기",
+            "쇼핑라이브 5초 보면 +150원", "쇼핑라이브 5초 보면 +5원 충전", "결제 5초 보면 5원", "5초 보면 5원 구매하기",
+            "클릭 15원 알림받기 혜택보기")) {
+            assertFalse(label, isRewardAction(label))
+            assertNotNull(label, buttonRisk(label, false))
+        }
+        assertTrue(verifiedRewardRow("쇼핑라이브 5초 보면 +5원", emptyList()))
+        assertTrue(verifiedRewardRow("쇼핑 라이브 5초 보면 +5원", emptyList(), benefits = true))
+        assertTrue(verifiedRewardRow("아이허브 클릭 15원 혜택보기", emptyList(), benefits = true))
+        for (label in listOf("쇼핑라이브 5초 보면 +150원", "쇼핑라이브 5초 보면 +5원 결제", "쇼핑라이브 5초 보면 +5원 10원",
+            "쇼핑라이브 5초 보면 +5원 송금")) {
+            assertFalse(label, verifiedRewardRow(label, emptyList()))
+        }
+    }
+
+    @Test fun blogPostCardsAreContentButCheckoutControlsStayProtected() {
+        for (label in listOf("테무 양털 타월 4장 극세사 수건 흡수력 보풀 솔직 후기", "테무 양털 타월 4장 12,000원 구매 후기",
+            "REVIEW 9개", "태그", "양털 타월 검색결과")) {
+            assertFalse(label, isExecutionButton(label))
+            assertTrue(label, isBlogContentLabel(label))
+        }
+        for (label in listOf("결제하기", "구매하기", "주문하기", "송금", "송금하기", "이체", "N Pay 결제", "네이버 로그인",
+            "삭제", "삭제하기", "탈퇴", "권한 허용", "충전하기", "바로구매", "장바구니 담기", "회원가입", "본인 인증", "등록")) {
+            assertTrue(label, isExecutionButton(label))
+            assertFalse(label, isBlogContentLabel(label))
+        }
+        assertTrue(isBlogContentScreen(BLOG_APP_PACKAGE, listOf("테무 양털 타월 4장 12,000원 구매 후기", "태그"), guarded = false))
+        assertFalse(isBlogContentScreen(BLOG_APP_PACKAGE, listOf("구매하기"), guarded = false))
+        assertFalse(isBlogContentScreen(BLOG_APP_PACKAGE, listOf("확인", "취소"), guarded = false))
+        assertFalse(isBlogContentScreen(BLOG_APP_PACKAGE, listOf("양털 타월"), guarded = true))
+        assertFalse(isBlogContentScreen("com.android.chrome", listOf("양털 타월"), guarded = false))
     }
 }

@@ -67,7 +67,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="v${{ env.VERSION }}"
-          NOTES="Fork build of shpark3552/pocket-worker (signed with the fork signing key). The official Change03 release has a different signing certificate, so uninstall the official Pocket Worker first, install this APK, then pair again with a fresh registration QR."
+          NOTES="Fork build of shpark3552/pocket-worker, signed with the same fork signing key as v0.1.0-beta.37. Install it over beta.37 without uninstalling or pairing again. Beta 38: cursor edits (DELETE_CHARS / REPLACE_TEXT) work after the post body is tapped even when the title field left the tree; Naver Blog app list/search cards no longer trigger the whole-screen guard; small free click/watch rewards (클릭 N원 … 혜택보기, N초 보면 +N원) are recognised; Chrome omnibox Enter/Go is offered through the text field itself when no keyboard is bound."
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Pocket Worker ${{ env.VERSION }} (fork)" --prerelease --notes "$NOTES"
           else

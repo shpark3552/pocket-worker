@@ -138,7 +138,11 @@ internal fun revalidateAction(action: JSONObject, before: Observation, now: Obse
     }
     if (type in setOf("TYPE_AT_POINT","POINTER_TAP","ENTER")) {
         if (before.panes != now.panes || now.operatorNeedsOwner(action,null)) throw ScreenChanged()
-        if (type=="ENTER" && before.focusedEditor != now.focusedEditor) throw ScreenChanged()
+        if (type=="ENTER") {
+            val old = before.focusedEditor ?: before.enterField()
+            val current = now.focusedEditor ?: now.enterField()
+            if (old != current) throw ScreenChanged()
+        }
         return action
     }
     if (before.fingerprint == now.fingerprint) return action

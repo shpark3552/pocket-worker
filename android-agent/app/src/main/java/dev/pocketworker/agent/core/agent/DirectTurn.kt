@@ -58,13 +58,17 @@ internal class DirectTurn(private val view: Observation, private val app: String
 
     private val bodyField = view.bodyAnchor?.id?.takeIf { controls[it]?.first == "field" }
     private val visualBody = pointAtBody && inApp && phoneApps != null && view.cursorBody != null
-    private val cursorBodyOffered = inApp && phoneApps != null && view.cursorBody != null && (bodyField == null || visualBody)
+    // Typing through the title field needs the composer's title node. Cursor edits (delete/replace)
+    // still work when the title was scrolled away and the focused body is the anchor.
+    private val cursorBodyOffered = inApp && phoneApps != null && view.cursorBody?.titleVisible == true && (bodyField == null || visualBody)
+    private val cursorEditOffered = inApp && phoneApps != null && view.cursorBody != null
 
     fun packet() = JSONObject().put("turnId",view.id).put("inApp",inApp).put("text",JSONArray(text.toList()))
         .put("controls",JSONArray(controls.filterKeys { !visualBody || it != bodyField }.map { (id, value) ->
             JSONObject().put("id",id).put("kind",value.first).put("label",value.second)
         })).apply {
             if (cursorBodyOffered) put("bodyInput", true)
+            if (cursorEditOffered) put("editText", true)
             if (phoneApps != null && inApp) put("currentApp", phoneApps.getValue(view.pkg))
             if (phoneApps != null && !inApp) put("apps", JSONArray(NamedApps.chooser(phoneApps)))
         }
@@ -92,12 +96,12 @@ internal class DirectTurn(private val view: Observation, private val app: String
                 R.string.direct_body
             }
             "DELETE_CHARS" -> {
-                require(cursorBodyOffered)
+                require(cursorEditOffered)
                 out.put("type", type).put("count", raw.getInt("count"))
                 R.string.direct_delete
             }
             "REPLACE_TEXT" -> {
-                require(cursorBodyOffered)
+                require(cursorEditOffered)
                 out.put("type", type).put("find", raw.getString("find")).put("replace", raw.getString("replace"))
                 R.string.direct_replace
             }
