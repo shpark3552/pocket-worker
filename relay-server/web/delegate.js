@@ -167,6 +167,14 @@ function watchReconnect(){
     if(!document.hidden && job?.commandId===waitingFor)run(refresh);
   },Math.max(reconnectDelay,rateWait+150));
 }
+function keyToolsAvailable(){
+  // Precise key and cursor actions exist from Pocket Worker 0.1.0-beta.39.
+  const version=selectedDevice()?.worker_version||"";
+  const m=/^(\d+)\.(\d+)\.(\d+)(?:-(?:alpha|beta|rc)\.(\d+))?/.exec(version);
+  if(!m)return false;
+  const major=Number(m[1]),minor=Number(m[2]),patch=Number(m[3]),beta=Number(m[4]||0);
+  return major>0 || minor>1 || (minor===1 && (patch>0 || beta>=39));
+}
 function draw(){
   watchReconnect();
   document.documentElement.lang=lang;el("lang").textContent=lang==="en"?"한국어":"English";
@@ -183,7 +191,7 @@ function draw(){
   el("job-id").textContent=job?.commandId||"—";el("job-state").textContent=job?.state==="CANCELLED"?"CANCELED":job?.state||"IDLE";
   const budget=job && !job.persistentDirect ? " / "+(job.stepLimit||20) : "";
   el("progress").textContent=(job?.step||0)+budget+" · "+Math.floor((job?.elapsed_ms||0)/1000)+"s";
-  renderControls(job,app,busy,phone);
+  renderControls(job,app,busy,phone,keyToolsAvailable());
   el("action").textContent=job?.directTurn?.captureBlocked?el("screen-state").textContent:
     job?.action_pending?t("processing"):job?.display_status||"—";
   el("result").textContent=job?.result||(job && terminal.has(job.state)?job.display_status:"")||"—";
