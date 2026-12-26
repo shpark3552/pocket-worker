@@ -8,7 +8,8 @@
     "bindings": [
       { "name": "OWNERS", "class_name": "OwnerRelay" },
       { "name": "REGISTRY", "class_name": "Registry" }
-    ]
+    ],
+    "code_update_strategy": { "mode": "immediate" }
   },
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["OwnerRelay", "Registry"] }
