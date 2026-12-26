@@ -1,6 +1,9 @@
 import { check, fields, id, json } from "./common.js";
 import { turnAvailable } from "./direct-control.js";
 
+// Phones send a 1280px-wide JPEG; base64 of the 190 KB byte cap fits in this many characters.
+export const PREVIEW_BASE64_LIMIT = 260000;
+
 export function requestPreview(relay, job, data, now) {
   fields(data, ["turnId"]);
   const turn = job.directTurn, turnId = id(data.turnId);
@@ -58,7 +61,7 @@ export function receivePreview(relay, ws, device, packet, now) {
     return;
   }
   const image = packet.jpeg;
-  if (!live || typeof image !== "string" || image.length > 160000 || !image.startsWith("/9j/") ||
+  if (!live || typeof image !== "string" || image.length > PREVIEW_BASE64_LIMIT || !image.startsWith("/9j/") ||
       !/^[A-Za-z0-9+/]+={0,2}$/.test(image) || image.length % 4 !== 0) {
     pending.finish(json({code:"PREVIEW_UNAVAILABLE"},409));
     return;

@@ -30,8 +30,14 @@ class NetworkPolicyTest {
         val rng=Random(7)
         assertEquals(2000L,NetworkPolicy.reconnect(0,rng))
         assertTrue((0..100).all { NetworkPolicy.reconnect(3,rng) in 8000L..16000L })
+        assertTrue((0..100).all { NetworkPolicy.reconnect(4,rng) in 16000L..32000L })
         val capped=(0..50).map { NetworkPolicy.reconnect(100,rng) }
-        assertTrue(capped.all { it in 150000L..300000L })
+        assertTrue(capped.all { it in 22500L..45000L })
         assertTrue(capped.distinct().size>1)
+    }
+    @Test fun aDroppedWorkerSocketComesBackWithinAMinute() {
+        val rng=Random(11)
+        for (attempt in 0..20) assertTrue(NetworkPolicy.reconnect(attempt,rng) <= NetworkPolicy.MAX_RECONNECT)
+        assertTrue(NetworkPolicy.MAX_RECONNECT in 30_000L..60_000L)
     }
 }

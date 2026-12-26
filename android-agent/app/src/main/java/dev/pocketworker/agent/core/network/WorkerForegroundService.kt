@@ -93,6 +93,11 @@ class WorkerForegroundService : Service() {
         connection = scope.launch {
             val networks = runCatching { RelayNetworks(getSystemService(ConnectivityManager::class.java)) }
                 .onFailure { log("NetworkCallback " + RelayDiagnostics.describe(it)) }.getOrNull()
+            // Keep the CPU awake while the worker service runs, so the heartbeat, token renewal and
+            // reconnect keep going after a direct session ends and the tablet screen turns off.
+            val keepAlive = getSystemService(PowerManager::class.java)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PocketWorker:relay").apply { setReferenceCounted(false) }
+            runCatching { keepAlive.acquire() }.onFailure { log("KeepAlive " + RelayDiagnostics.describe(it)) }
             try {
                 RelayClient(RelayApi(store)).run(::log, state = { online, issue ->
                     if (isActive) {
@@ -106,7 +111,8 @@ class WorkerForegroundService : Service() {
                         currentEngine = engine
                         val lock = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"PocketWorker:job")
                         try {
-                            if (engine.persistentDirect) lock.acquire() else lock.acquire(15 * 60_000L)
+                            val hold = engine.wakeLockMillis
+                            if (hold == 0L) lock.acquire() else lock.acquire(hold)
                             engine.run()
                         } catch (e: CancellationException) { throw e }
                         catch (e: Exception) { log(e.message?.take(120) ?: tr(R.string.job_end)) }
@@ -127,6 +133,7 @@ class WorkerForegroundService : Service() {
             }
             catch (e: Exception) { log(tr(R.string.session_end) + " · " + RelayDiagnostics.describe(e)) }
             finally {
+                runCatching { if (keepAlive.isHeld) keepAlive.release() }
                 runCatching { networks?.close() }
                 if (isActive) stopSelf()
             }

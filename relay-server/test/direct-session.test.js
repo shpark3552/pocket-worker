@@ -344,3 +344,23 @@ test("cursor text edit actions are bounded", async ()=>{
   assert.equal(readAction({type:"TYPE_BODY",text:"가".repeat(4000)}).text.length,4000);
   assert.throws(()=>readAction({type:"TYPE_BODY",text:"가".repeat(4001)}));
 });
+
+test("phone previews accept 1280px pictures and reject oversized frames", async ()=>{
+  const {receivePreview,PREVIEW_BASE64_LIMIT}=await import("../src/pointer-preview.js");
+  assert.equal(PREVIEW_BASE64_LIMIT,260000);
+  const now=Date.now(), turnId=randomUUID(), ws={};
+  const job={state:"RUNNING",directTurn:{turnId,expiresAt:new Date(now+60000).toISOString()}};
+  function ask(jpeg){
+    let done=null;
+    const relay={previews:new Map(),one:()=>job,expire:()=>job,write(){}};
+    relay.previews.set("dev",{requestId:"req-1",turnId,jobId:"job-1",ws,finish:value=>{done=value;}});
+    receivePreview(relay,ws,"dev",{requestId:"req-1",commandId:"job-1",turnId,jpeg},now);
+    return done;
+  }
+  const fits=PREVIEW_BASE64_LIMIT-PREVIEW_BASE64_LIMIT%4;
+  const good="/9j/"+"A".repeat(fits-4);
+  const ok=await ask(good).json();
+  assert.equal(ok.previewId,"req-1");assert.equal(ok.jpeg,good);
+  const big=await ask("/9j/"+"A".repeat(PREVIEW_BASE64_LIMIT)).json();
+  assert.equal(big.code,"PREVIEW_UNAVAILABLE");
+});

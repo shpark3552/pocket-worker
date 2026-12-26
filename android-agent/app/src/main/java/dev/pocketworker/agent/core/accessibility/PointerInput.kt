@@ -96,6 +96,12 @@ private fun AgentAccessibilityService.pointerGeometry(o: Observation): PreviewGe
 
 internal enum class PointerCapture { PREVIEW, VERIFY_TAP, VERIFY_TEXT }
 
+// The picture is sent as base64 inside one POINTER_FRAME. 1280px on the long side keeps small body
+// text readable; the relay accepts up to PREVIEW_BASE64_LIMIT characters, so the JPEG bytes must
+// stay under PREVIEW_BYTES (base64 is about 4/3 of the bytes).
+internal const val PREVIEW_BYTES = 190_000
+internal const val PREVIEW_BASE64_LIMIT = 260_000
+
 @RequiresApi(33)
 internal suspend fun AgentAccessibilityService.capturePointer(o: Observation, token: String, mode: PointerCapture = PointerCapture.PREVIEW): AppPreview? = withContext(Dispatchers.Main.immediate) {
     if (!pointerAvailable(o)) return@withContext null
@@ -114,7 +120,7 @@ internal suspend fun AgentAccessibilityService.capturePointer(o: Observation, to
             raw.width == screen.width() && raw.height == screen.height() -> screen
             else -> return@withContext null
         }
-        var longest = minOf(960, maxOf(screen.width(),screen.height()))
+        var longest = minOf(1280, maxOf(screen.width(),screen.height()))
         while (longest >= 240) {
             val scale = longest.toFloat()/maxOf(screen.width(),screen.height())
             val small = Bitmap.createBitmap(maxOf(1,(screen.width()*scale).toInt()),maxOf(1,(screen.height()*scale).toInt()),Bitmap.Config.ARGB_8888)
@@ -134,9 +140,11 @@ internal suspend fun AgentAccessibilityService.capturePointer(o: Observation, to
                 }
                 if (mode == PointerCapture.VERIFY_TAP) return@withContext frame("")
                 val out = ByteArrayOutputStream()
-                small.compress(Bitmap.CompressFormat.JPEG,65,out)
-                if (out.size() > 120000) { out.reset(); small.compress(Bitmap.CompressFormat.JPEG,42,out) }
-                if (out.size() <= 120000) return@withContext frame(Base64.encodeToString(out.toByteArray(),Base64.NO_WRAP))
+                for (quality in if (longest >= 1200) intArrayOf(62, 50, 40) else intArrayOf(65, 42)) {
+                    out.reset()
+                    small.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                    if (out.size() <= PREVIEW_BYTES) return@withContext frame(Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP))
+                }
             } finally { small.recycle() }
             longest = longest * 3 / 4
         }

@@ -29,8 +29,11 @@ import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
 object NetworkPolicy {
+    // The spare phone is opened remotely for long sessions, so a dropped socket must come back
+    // within about half a minute instead of waiting up to five minutes between attempts.
+    const val MAX_RECONNECT: Long = 45_000L
     fun reconnect(attempt: Int, random: Random = Random.Default): Long {
-        val ceiling = minOf(300_000L, 2_000L shl attempt.coerceIn(0,8))
+        val ceiling = minOf(MAX_RECONNECT, 2_000L shl attempt.coerceIn(0,5))
         return random.nextLong(maxOf(2000,ceiling / 2),ceiling + 1)
     }
     fun poll(unchanged: Int, hint: Int): Long = 1000L * maxOf(hint.coerceIn(15,60), when (unchanged) { 0 -> 15; 1 -> 30; else -> 60 })
@@ -217,10 +220,16 @@ internal class RelayClient(private val api: RelayApi, private val role: String =
                     recovered = false
                 }
                 when {
-                    close == 4001 -> throw RelayStopped(RelayIssue.REPLACED)
                     close == 1008 && e is SocketClosed && e.reason == "device revoked" ->
                         throw RelayStopped(RelayIssue.REPAIR)
-                    status == 401 || status == 403 || close == 1008 -> {
+                    close == 4001 -> {
+                        // Another socket with this device's credentials took over the relay slot, most
+                        // often our own previous connection that was still half open. Reconnect with a
+                        // fresh token after the short backoff instead of pausing until someone opens the app.
+                        rejected = token
+                        log("$tag SOCKET close=4001 replaced; reconnecting")
+                    }
+                    status == 401 || status == 403 -> {
                         if (stage == "AUTH" || recovered) {
                             throw RelayStopped(if (status == 403) RelayIssue.DENIED else RelayIssue.REPAIR)
                         }
@@ -230,6 +239,13 @@ internal class RelayClient(private val api: RelayApi, private val role: String =
                         log(tr(R.string.relay_refresh))
                         if (retryAfter > 0) delay(retryAfter)
                         continue
+                    }
+                    close == 1008 -> {
+                        // The relay ended this socket (for example the device token expired while the
+                        // phone slept, or a newer connection replaced it). A fresh token and the short
+                        // backoff bring the worker back online without waking anyone up.
+                        rejected = token
+                        log("$tag SOCKET close=1008 session ended; refreshing and reconnecting")
                     }
                     status != null && (status in 300..399 || status in listOf(400,404,405,426)) ->
                         throw RelayStopped(RelayIssue.ADDRESS)

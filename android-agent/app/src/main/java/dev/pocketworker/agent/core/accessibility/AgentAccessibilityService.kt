@@ -24,6 +24,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -554,6 +555,9 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
             "TYPE_BODY" -> {
                 if (!phoneOperator || Build.VERSION.SDK_INT < 33 || !currentView.sameCursorComposer(o, true)) changed()
                 enterCursorBody(currentView,live.getString("text"),live.takeIf { it.has("previewId") })
+                // The keyboard covers half of the editor after a long body was typed. Hide it without
+                // BACK or a tap, then put the normal keyboard mode back for the next typing action.
+                runCatching { hideSoftKeyboardAfterBody() }
             }
             "DELETE_CHARS" -> {
                 if (!phoneOperator || Build.VERSION.SDK_INT < 33 || !currentView.sameCursorComposer(o, true)) changed()
@@ -704,6 +708,26 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
 
     internal fun bodyPointVisible(window: Int, point: Point) =
         visiblePoint(window, Rect(point.x - 1, point.y - 1, point.x + 1, point.y + 1)) == point
+
+    // Hiding the soft keyboard through the accessibility soft keyboard show mode never sends BACK
+    // and never taps anything, so it cannot confirm or submit a dialog. The previous mode is
+    // restored right after the keyboard hides so the next typing action can open it again.
+    internal suspend fun hideSoftKeyboardAfterBody() {
+        val controller = softKeyboardController ?: return
+        if (windows.none { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }) return
+        val previous = controller.showMode
+        if (previous == AccessibilityService.SHOW_MODE_HIDDEN) return
+        val hidden = runCatching { controller.setShowMode(AccessibilityService.SHOW_MODE_HIDDEN) }.getOrDefault(false)
+        if (!hidden) return
+        try {
+            withTimeoutOrNull(1_200) {
+                while (windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }) delay(70)
+            }
+        } finally {
+            val restore = if (previous == AccessibilityService.SHOW_MODE_IGNORE_HARD_KEYBOARD) previous else AccessibilityService.SHOW_MODE_AUTO
+            runCatching { controller.setShowMode(restore) }
+        }
+    }
 
     private fun visiblePoint(windowId: Int, bounds: Rect): Point? {
         val windows = this.windows

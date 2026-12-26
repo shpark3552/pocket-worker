@@ -4,6 +4,9 @@ export function directControls(send,serverNow,readPreview) {
   const panel=document.getElementById("direct"), controls=document.getElementById("screen-controls");
   let rendered=null, pendingBody=null, locked=false, clearPreview=()=>{}, nextPreviewAt=0;
   let picturedJob=null, resumePreview=null;
+  // The last phone picture of the running job. It stays on screen while the phone confirms an
+  // action and is refreshed automatically, so a tap aimed at the picture never lands on a field.
+  let held=null, queuedLoad=null;
   document.addEventListener("visibilitychange",()=>{if(document.hidden)clearPreview();});
   const text=(en,ko)=>document.documentElement.lang==="ko"?ko:en;
   function button(label,fn,container=controls) {
@@ -73,13 +76,29 @@ export function directControls(send,serverNow,readPreview) {
     } else state.removeAttribute("role");
     if(state.textContent!==hint)state.textContent=hint;
     if(job?.commandId!==picturedJob || job?.state!=="RUNNING")picturedJob=null;
-    const key=turn?[job.commandId,turn.turnId,turn.captureBlocked,document.documentElement.lang].join(":"):null;
+    const follows=Boolean(phone && readPreview);
+    if(held && (!job || held.job!==job.commandId || job.state!=="RUNNING" || (turn && !(turn.pointer && follows)))) {
+      URL.revokeObjectURL(held.url);held=null;
+    }
+    const waiting=!turn && Boolean(job && job.state==="RUNNING" && phone && follows && held && held.job===job.commandId);
+    const key=turn?[job.commandId,turn.turnId,turn.captureBlocked,document.documentElement.lang].join(":")
+      :waiting?["waiting",job.commandId,document.documentElement.lang].join(":"):null;
     if (rendered!==key) {
       // Keep the scroll range while waiting for the phone to return a new turn.
-      controls.style.minHeight=(!turn && picturedJob) ? controls.getBoundingClientRect().height+"px" : "";
-      clearPreview();clearPreview=()=>{};resumePreview=null;
+      controls.style.minHeight=(!turn && picturedJob && !waiting) ? controls.getBoundingClientRect().height+"px" : "";
+      clearPreview();clearPreview=()=>{};resumePreview=null;queuedLoad=null;
       controls.replaceChildren();rendered=key;
-      if(turn?.captureBlocked) {
+      if(waiting) {
+        const box=group(text("Phone screen","공기계 화면"));
+        const picture=document.createElement("div"),surface=document.createElement("div"),img=document.createElement("img");
+        picture.className="touch-picture held-picture";surface.className="touch-surface";img.className="touch-preview";
+        img.alt=text("Last phone screen while this action is confirmed","이번 동작을 확인하는 동안 보여 주는 직전 공기계 화면");
+        img.draggable=false;img.src=held.url;surface.style.setProperty("--ratio",held.ratio);
+        surface.append(img);picture.append(surface);
+        const hint=document.createElement("p");hint.setAttribute("role","status");
+        hint.textContent=text("Waiting for the phone to confirm this action. The last picture stays here until the new screen is ready.","공기계가 이번 동작을 확인하는 중이에요. 새 화면이 준비될 때까지 직전 화면을 그대로 보여 줄게요.");
+        box.append(picture,hint);
+      } else if(turn?.captureBlocked) {
         button(text("Read phone screen again","현재 화면 다시 읽기"),()=>send(job.commandId,turn.turnId,{type:"REFRESH"}));
       } else if (turn) {
         const act=action=>send(job.commandId,turn.turnId,action);
@@ -97,6 +116,8 @@ export function directControls(send,serverNow,readPreview) {
             surface.className="touch-surface";
             picture.hidden=picturedJob!==job.commandId;
             let preview=null, url=null, fetching=false, generation=0, press=null;
+            const carry=held && held.job===job.commandId ? held : null;
+            if(carry)picture.hidden=false;
             const instructions=()=>{hint.textContent=pickBody
               ? (preview ? text("Click the first line in the picture, then type the post body below.","그림에서 본문 첫 줄을 누른 뒤 아래에서 본문을 입력하세요.")
                 : text("Use Choose post body position on this page to click the line yourself.","이 페이지에서 ‘본문 위치 선택’을 열고 그림 속 첫 줄을 직접 누르세요."))
@@ -104,13 +125,14 @@ export function directControls(send,serverNow,readPreview) {
             const reset=()=>{
               generation++;press=null;preview=null;selectedPoint=null;mark.hidden=true;if(submitHere)submitHere.hidden=true;
               if(needsPoint && bodyHint)bodyHint.textContent=text("Choose the body line in the current picture.","현재 화면에서 본문을 넣을 줄을 선택하세요.");
-              if(url)URL.revokeObjectURL(url);url=null;img.hidden=true;img.removeAttribute("src");
+              if(url && !(held && held.url===url))URL.revokeObjectURL(url);url=null;img.hidden=true;img.removeAttribute("src");
             };
             clearPreview=reset;
             const load=async(followSwitch=true)=>{
               if(fetching||document.hidden||locked||rendered!==key)return;
               picturedJob=job.commandId;picture.hidden=false;
-              reset();const current=generation;fetching=true;
+              generation++;press=null;preview=null;selectedPoint=null;mark.hidden=true;if(submitHere)submitHere.hidden=true;
+              const current=generation;fetching=true;
               hint.textContent=text("Reading the current app picture…","현재 앱 화면을 가져오고 있어요.");
               try{
                 const valid=()=>rendered===key && current===generation && !document.hidden;
@@ -130,11 +152,15 @@ export function directControls(send,serverNow,readPreview) {
                 }
                 if(!valid() || response?.turnId!==turn.turnId)return;
                 const bytes=Uint8Array.from(atob(response.jpeg),c=>c.charCodeAt(0));
-                url=URL.createObjectURL(new Blob([bytes],{type:"image/jpeg"}));
-                img.src=url;
+                const previous=url, next=URL.createObjectURL(new Blob([bytes],{type:"image/jpeg"}));
+                url=next;img.src=url;
                 await img.decode();
                 if(!valid() || !img.naturalHeight || !img.naturalWidth)return;
-                surface.style.setProperty("--ratio",String(img.naturalWidth/img.naturalHeight));
+                const ratio=String(img.naturalWidth/img.naturalHeight);
+                surface.style.setProperty("--ratio",ratio);
+                if(previous && !(held && held.url===previous))URL.revokeObjectURL(previous);
+                if(held && held.url!==url)URL.revokeObjectURL(held.url);
+                held={job:job.commandId,url,ratio};
                 preview=response.previewId;img.hidden=false;instructions();
               }catch(error){
                 // Continue a user-requested picture at most once. Never carry a tap or body position across apps.
@@ -149,11 +175,14 @@ export function directControls(send,serverNow,readPreview) {
               finally{fetching=false;}
             };
             resumePreview=id=>id===turn.turnId && load(false);
+            // While the picture is already on screen, a new turn refreshes it by itself.
+            if(carry)queuedLoad=()=>load(false);
             button(text("View current phone screen","현재 공기계 화면 보기"),()=>load(),box);
             if(bodyInput)button(text("Choose post body position","본문 위치 선택"),()=>{pickBody=true;needsPoint=true;instructions();if(!preview)load();},box);
             button(text("Tap an app control","화면 항목 누르기"),()=>{pickBody=false;needsPoint=Boolean(turn.pointText);selectedPoint=null;mark.hidden=true;if(submitHere)submitHere.hidden=true;instructions();if(!preview)load();},box);
             img.hidden=true;img.draggable=false;
             surface.append(img,mark);picture.append(surface);box.append(picture,hint);
+            if(carry){img.src=carry.url;img.hidden=false;surface.style.setProperty("--ratio",carry.ratio);}
             if(bodyInput){submitHere=button(text("Type body at selected position","선택한 위치에 본문 입력"),null,box);submitHere.hidden=true;}
             // A press must start and end on the same decoded picture, outside the padding.
             img.onpointerdown=e=>{
@@ -267,5 +296,6 @@ export function directControls(send,serverNow,readPreview) {
       }
     }
     for(const element of controls.querySelectorAll("button, textarea"))element.disabled=busy || element.hasAttribute("data-over-limit");
+    if(!busy && queuedLoad){const start=queuedLoad;queuedLoad=null;start();}
   };
 }

@@ -42,6 +42,9 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
     val persistentDirect = directSession && phoneOperator && command.optBoolean("persistentDirect")
     private val end: Long? = if (persistentDirect && command.has("deadline") && command.isNull("deadline")) null
         else Instant.parse(command.getString("deadline")).toEpochMilli()
+    // How long the phone should stay awake for this job: a direct session runs for an hour, not 15 minutes.
+    val wakeLockMillis: Long get() = if (persistentDirect) 0L else
+        (end ?: 0L).let { it - System.currentTimeMillis() }.coerceIn(60_000L, 65 * 60_000L)
     private val automaticApps = !isDirect && command.optString("appSelection") == "automatic"
     private val usesPhoneApps = phoneControl || automaticApps
     private val answers = ArrayDeque<String>()
@@ -362,6 +365,7 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
         }
         var previous = ""; var repeats = 0
         var staleAttempts = 0
+        var lastDirectScreen: String? = null
         var scopedDevice: AgentDevice? = null
         var selectedApps = emptyMap<String, String>()
         val goal = command.getString("goal")
@@ -398,7 +402,18 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
                         return
                     }
                     service.settle()
-                    val o = service.observe()
+                    var o = service.observe()
+                    if (isDirect && o.pkg.isNotEmpty() && o.fingerprint != lastDirectScreen) {
+                        // After a screen change (back from a picker, a freshly drawn page) the views can
+                        // finish drawing after the first read and leave buttons like 첨부 missing.
+                        // Sample the screen once more after a short pause and keep the fuller result.
+                        lastDirectScreen = o.fingerprint
+                        delay(550)
+                        service.settle()
+                        val again = service.observe()
+                        if (again.pkg == o.pkg && again.window == o.window && again.fingerprint != o.fingerprint) o = again
+                        lastDirectScreen = o.fingerprint
+                    }
                     val action = if (isDirect) nextDirect(service,o,selectedApps) else {
                         if (automaticApps) {
                             val names = suggestedApps.keys + listOf(o.pkg) + selectedApps.keys

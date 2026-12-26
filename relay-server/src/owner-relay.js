@@ -213,6 +213,17 @@ export class OwnerRelay extends DurableObject {
     return this.ctx.getWebSockets(device).find(s => s.readyState === 1 && s.deserializeAttachment()?.exp > Date.now());
   }
 
+  // A worker socket whose access token expired while the phone slept is no longer usable, yet the
+  // phone still thinks it is connected. Closing it (1008) tells the app to refresh its token and
+  // reconnect right away instead of waiting for a message that never comes.
+  closeStaleSockets(device) {
+    for (const s of this.ctx.getWebSockets(device)) {
+      if (s.readyState !== 1) continue;
+      if (s.deserializeAttachment()?.exp > Date.now()) continue;
+      try { s.close(1008, "session unavailable"); } catch { /* already closing */ }
+    }
+  }
+
   deliver(job, initial = false) {
     const ws = this.socket(job.deviceId);
     if (!ws) return;
@@ -303,6 +314,7 @@ export class OwnerRelay extends DurableObject {
   }
 
   directConnection(deviceId,now,previousActivity) {
+    this.closeStaleSockets(deviceId);
     const ws=this.socket(deviceId), peer=ws?.deserializeAttachment(), last=peer?.lastActive || previousActivity;
     const connection=!ws?"offline":last && now-last>=60000?"hibernating":"online";
     return {connection,...(peer?.workerVersion?{worker_version:peer.workerVersion}:{})};
@@ -385,6 +397,7 @@ export class OwnerRelay extends DurableObject {
       budget(this,delegate.id,now,"jobs",false);
     }
     check(this.one("SELECT id FROM devices WHERE id=?", deviceId), 404, "NOT_FOUND");
+    this.closeStaleSockets(deviceId);
     const worker=this.socket(deviceId);
     check(worker,409,"DEVICE_OFFLINE");
     if (delegate?.direct_app) check(worker.deserializeAttachment()?.direct===true,409,"UPDATE_WORKER_FOR_DIRECT_CONTROL");
@@ -526,6 +539,7 @@ export class OwnerRelay extends DurableObject {
             links.set(JSON.parse(row.devices)[0], {id:row.id,operator:row.phone_operator===1});
           }
           const devices = rows.toArray().map(row => {
+            this.closeStaleSockets(row.id);
             const socket = this.socket(row.id);
             const attachment = socket?.deserializeAttachment();
             const last = attachment?.lastActive || row.last_active;

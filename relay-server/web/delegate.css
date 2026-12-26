@@ -8,6 +8,7 @@
 @supports(height:1svh){.touch-picture{--viewer-height:min(65svh,960px)}}
 .touch-surface{position:relative;width:min(100%,calc(var(--viewer-height) * var(--ratio,0.5)))}
 .touch-preview{display:block;width:100%;height:auto;cursor:crosshair;touch-action:manipulation}
+.touch-picture.held-picture .touch-preview{cursor:default;opacity:.9}
 .touch-mark{position:absolute;width:18px;height:18px;border:3px solid #fff;border-radius:50%;background:rgba(0,88,210,.45);box-shadow:0 0 0 2px #0759be;transform:translate(-50%,-50%);pointer-events:none}
 #screen-controls .text-count{margin:-.35rem 0 .65rem;font-size:.875rem;font-variant-numeric:tabular-nums}
 #screen-controls textarea[aria-invalid=true]{border:2px solid #af392c}
