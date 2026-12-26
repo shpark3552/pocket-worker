@@ -123,7 +123,12 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
         serviceInfo = info.apply { flags = if (enable) flags or flag else flags and flag.inv() }
         composingIme = enable
     }
-    override fun onServiceConnected() { restrictTo(emptyMap()); current = this }
+    override fun onServiceConnected() { restoreSoftKeyboardMode(); restrictTo(emptyMap()); current = this }
+    // Only undo our own temporary HIDDEN mode; never change any other keyboard show mode.
+    private fun restoreSoftKeyboardMode() {
+        val controller = softKeyboardController ?: return
+        if (controller.showMode == AccessibilityService.SHOW_MODE_HIDDEN) runCatching { controller.setShowMode(AccessibilityService.SHOW_MODE_AUTO) }
+    }
     private fun restrictTo(apps: Map<String, String>) {
         lastNavigation = null
         activeBodyWindow = null
@@ -173,6 +178,7 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
         }
     }
     fun endSession() {
+        restoreSoftKeyboardMode()
         lastCursorBody = null
         rememberedCursorBody = null
         workerDisplay.clear()
@@ -716,7 +722,11 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
         val controller = softKeyboardController ?: return
         if (windows.none { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }) return
         val previous = controller.showMode
-        if (previous == AccessibilityService.SHOW_MODE_HIDDEN) return
+        if (previous == AccessibilityService.SHOW_MODE_HIDDEN) {
+            // A previous attempt stopped before restoring: put the normal mode back so typing can open the keyboard.
+            runCatching { controller.setShowMode(AccessibilityService.SHOW_MODE_AUTO) }
+            return
+        }
         val hidden = runCatching { controller.setShowMode(AccessibilityService.SHOW_MODE_HIDDEN) }.getOrDefault(false)
         if (!hidden) return
         try {
