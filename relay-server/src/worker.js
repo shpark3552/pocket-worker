@@ -178,3 +178,4 @@ export default {
     }
   },
 };
+// ops: touch to trigger Cloudflare Workers Builds redeploy and refresh the device socket (2026-12-26 KST)
