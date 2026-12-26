@@ -364,3 +364,28 @@ test("phone previews accept 1280px pictures and reject oversized frames", async 
   const big=await ask("/9j/"+"A".repeat(PREVIEW_BASE64_LIMIT)).json();
   assert.equal(big.code,"PREVIEW_UNAVAILABLE");
 });
+
+test("controls from another window of the app are accepted as node paths", async ()=>{
+  const {readTurn,readAction}=await import("../src/direct-control.js");
+  const now=Date.now(), turnId=randomUUID();
+  const view={turnId,inApp:true,currentApp:"Blog",text:[],controls:[
+    {id:"r.1",label:"대표",kind:"tap"},{id:"r~1.2",label:"텍스트 설정",kind:"tap"},{id:"r~2.0.4",label:"제목",kind:"field"}
+  ]};
+  const turn=readTurn(view,now,now+60000,true,true);
+  assert.deepEqual(turn.controls.map(c=>c.id),["r.1","r~1.2","r~2.0.4"]);
+  assert.deepEqual(readAction({type:"CLICK",nodeId:"r~1.2"}),{type:"CLICK",nodeId:"r~1.2"});
+  assert.throws(()=>readTurn({...view,controls:[{id:"r~.1",label:"x",kind:"tap"}]},now,now+60000,true,true));
+  assert.throws(()=>readTurn({...view,controls:[{id:"r.1.2.3~",label:"x",kind:"tap"}]},now,now+60000,true,true));
+  assert.throws(()=>readAction({type:"CLICK",nodeId:"w.1"}));
+});
+
+test("a stop request ends a direct session after the grace period", async ()=>{
+  const {cancelDue,CANCEL_GRACE_MS}=await import("../src/direct-control.js");
+  const now=Date.now();
+  assert.equal(cancelDue({state:"RUNNING",updated:now,deadline:now+3600000}),null);
+  assert.equal(cancelDue({state:"CANCEL_REQUESTED",updated:now,cancelRequestedAt:now,deadline:now+3600000}),now+CANCEL_GRACE_MS);
+  assert.equal(cancelDue({state:"CANCEL_REQUESTED",updated:now,deadline:now+1000}),now+1000);
+  assert.equal(cancelDue({state:"CANCEL_REQUESTED",updated:now,deadline:null}),now+CANCEL_GRACE_MS);
+  assert.equal(cancelDue({state:"CANCEL_REQUESTED",updated:now-500}),now-500+CANCEL_GRACE_MS);
+  assert.equal(cancelDue(null),null);
+});

@@ -45,7 +45,10 @@ fun hash(text: String) = MessageDigest.getInstance("SHA-256").digest(text.toByte
 data class Observation(val id: String, val pkg: String, val window: Int, val body: JSONObject, val fingerprint: String, val nodes: Map<String, AccessibilityNodeInfo>,
                        val rows: Map<String, String> = emptyMap(), val panes: List<String> = emptyList(),
                        val drawingOrder: Map<String,Int> = emptyMap(), val bodyImeAllowed: Boolean = false,
-                       val ownerConfirmation: Boolean = true) {
+                       val ownerConfirmation: Boolean = true,
+                       // Other visible windows of the same app (popup menus, floating editor toolbars) walked
+                       // with this observation, and the layer of each walked window keyed by path prefix.
+                       val auxiliaryWindows: Set<Int> = emptySet(), val windowOrder: Map<String, Int> = emptyMap()) {
     internal val bodyAnchor by lazy { findBodyAnchor() }
     internal var previousCursorBody: CursorBody? = null
     internal val cursorBody by lazy { findCursorBody() }
@@ -72,7 +75,14 @@ interface AgentDevice {
 }
 
 class AgentAccessibilityService : AccessibilityService(), AgentDevice {
-    companion object { @Volatile var current: AgentAccessibilityService? = null; private set }
+    companion object {
+        @Volatile var current: AgentAccessibilityService? = null; private set
+        // Android normally answers dispatchGesture within the gesture duration. When the callback is
+        // lost the engine used to wait forever on "확인 중"; after this limit the gesture fails cleanly.
+        internal const val GESTURE_RESULT_TIMEOUT_MS = 4_000L
+        // takeScreenshot can also stay silent while the display is busy; never wait indefinitely.
+        internal const val SCREENSHOT_TIMEOUT_MS = 5_000L
+    }
     internal val workerDisplay by lazy { WorkerDisplay(this) }
     private val store by lazy { dev.pocketworker.agent.core.SecureStore(this) }
     override suspend fun prepareDisplay(commandId: String, deadline: Long) = workerDisplay.prepare(commandId,deadline)
@@ -263,16 +273,16 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
         val order = mutableMapOf<String,Int>()
         val panes = mutableListOf(root.className?.toString().orEmpty())
         val screen = Rect().also(root::getBoundsInScreen)
-        var visited = 0
-        var chars = 0
-        var truncated = false
         val directPhone = phoneScope && phoneOperator
         val maxVisited = if (directPhone) 900 else 400
         val maxNodes = if (directPhone) 240 else 100
         val maxChars = if (directPhone) 24_000 else 7500
-        fun walk(n: AccessibilityNodeInfo, path: String, depth: Int, itemRoot: String?) {
-            if (++visited > maxVisited || nodes.length() >= maxNodes || chars >= maxChars || depth > 25) { truncated = true; return }
-            if (Build.VERSION.SDK_INT < 33 && !n.refresh()) { truncated = true; return }
+        class Walk(val maxVisited: Int, val maxNodes: Int, val maxChars: Int) {
+            var visited = 0; var counted = 0; var chars = 0; var truncated = false
+        }
+        fun walk(n: AccessibilityNodeInfo, path: String, depth: Int, itemRoot: String?, budget: Walk) {
+            if (++budget.visited > budget.maxVisited || budget.counted >= budget.maxNodes || budget.chars >= budget.maxChars || depth > 25) { budget.truncated = true; return }
+            if (Build.VERSION.SDK_INT < 33 && !n.refresh()) { budget.truncated = true; return }
             if (!n.isVisibleToUser) return
             if (n.drawingOrder>0) order[path]=n.drawingOrder
             val row = if (n.collectionItemInfo != null) path else itemRoot
@@ -299,22 +309,51 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
                 nodes.put(item)
                 byId[path] = n
                 if (row != null) rows[path] = row
-                chars += label.length + desc.length + rid.length
+                budget.counted++
+                budget.chars += label.length + desc.length + rid.length
             }
             val collection = n.collectionInfo != null || n.className?.toString()?.substringAfterLast('.') in setOf("RecyclerView", "ListView", "GridView")
             for (i in 0 until n.childCount) {
-                if (visited >= maxVisited || nodes.length() >= maxNodes || chars >= maxChars) { truncated = true; break }
+                if (budget.visited >= budget.maxVisited || budget.counted >= budget.maxNodes || budget.chars >= budget.maxChars) { budget.truncated = true; break }
                 val childPath = "$path.$i"
-                n.getChild(i)?.let { walk(it, childPath, depth + 1, if (collection) childPath else row) }
+                n.getChild(i)?.let { walk(it, childPath, depth + 1, if (collection) childPath else row, budget) }
             }
         }
-        walk(root, "r", 0, null)
+        val mainWalk = Walk(maxVisited, maxNodes, maxChars)
+        walk(root, "r", 0, null, mainWalk)
+        val windowOrder = mutableMapOf("r" to (runCatching { windows }.getOrNull()?.firstOrNull { it.id == root.windowId }?.layer ?: 0))
+        val auxiliaryWindows = mutableSetOf<Int>()
+        var auxiliarySafe = true
+        if (directPhone) {
+            // The active window is not the whole screen. A popup menu or a floating editor toolbar
+            // (for example the photo '대표' button or the text style menu) can live in another
+            // window of the same app. Walk those windows too, with a small budget of their own so a
+            // long post body that truncates the main window cannot hide them.
+            val extras = runCatching { windows }.getOrNull().orEmpty()
+                .filter { it.id != root.windowId && it.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                    !Rect().also(it::getBoundsInScreen).isEmpty }
+                .sortedBy { it.layer }
+            val extraWalk = Walk(400, 120, 8_000)
+            var index = 0
+            for (window in extras) {
+                val extraRoot = window.root ?: continue
+                if (extraRoot.packageName?.toString() != pkg) continue
+                index++
+                val prefix = "r~$index"
+                if (auxiliarySafe && !safePreviewWindow(extraRoot, pkg)) auxiliarySafe = false
+                walk(extraRoot, prefix, 0, null, extraWalk)
+                auxiliaryWindows.add(window.id)
+                windowOrder[prefix] = window.layer
+            }
+            if (extraWalk.truncated) mainWalk.truncated = true
+        }
+        val truncated = mainWalk.truncated
         body.put("package", pkg).put("window", root.windowId).put("nodes", nodes).put("truncated", truncated)
             .put("screenBounds", JSONArray(listOf(screen.left, screen.top, screen.right, screen.bottom)))
-        if (directPhone && truncated && Build.VERSION.SDK_INT>=33 && safePreviewWindow(root,pkg)) body.put("previewChecked",true)
-        val fingerprint = hash(pkg + "|" + root.windowId + "|" + screen.flattenToString() + "|" + panes + "|" + nodes + "|" + order)
+        if (directPhone && truncated && Build.VERSION.SDK_INT>=33 && auxiliarySafe && safePreviewWindow(root,pkg)) body.put("previewChecked",true)
+        val fingerprint = hash(pkg + "|" + root.windowId + "|" + screen.flattenToString() + "|" + panes + "|" + nodes + "|" + order + "|" + windowOrder + "|" + auxiliaryWindows.sorted())
         return Observation(observationId, pkg, root.windowId, body, fingerprint, byId, rows, panes, order, directPhone,
-            ownerConfirmation = !directPhone || store.ownerConfirmation).also { observed ->
+            ownerConfirmation = !directPhone || store.ownerConfirmation, auxiliaryWindows = auxiliaryWindows, windowOrder = windowOrder).also { observed ->
             if (directPhone) {
                 observed.previousCursorBody = previousBody?.takeIf { it.title.windowId == root.windowId && it.title.packageName?.toString() == pkg }
                 lastCursorBody = observed.cursorBody
@@ -498,10 +537,11 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
             val node = view.nodes[id] ?: changed()
             val expected = node.identity()
             if (!node.refresh() || !node.isVisibleToUser || !node.isEnabled) changed("Target unavailable")
-            if (node.windowId != view.window || node.packageName?.toString() != view.pkg || node.identity() != expected) changed("Target identity changed")
+            val targetWindow = node.windowId
+            if ((targetWindow != view.window && targetWindow !in view.auxiliaryWindows) || node.packageName?.toString() != view.pkg || node.identity() != expected) changed("Target identity changed")
             val area = if (type=="TYPE") view.bodyAnchor?.takeIf { it.id==id }?.area ?: node.screenBounds() else node.screenBounds()
             if (!view.clearPoint(id,area.centerX(),area.centerY())) changed("Another control covers the target")
-            if (visiblePoint(view.window, area) == null) changed("Another window covers the target")
+            if (visiblePoint(targetWindow, area) == null) changed("Another window covers the target")
             return node
         }
         when (type) {
@@ -762,18 +802,30 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
         return point
     }
 
-    internal suspend fun gesture(path: Path, duration: Long, beforeTap: () -> Unit = {}) = suspendCancellableCoroutine<Unit> { c ->
+    // Every gesture waits for Android's result callback, but never without a limit: when the callback
+    // is lost (screen capture or window change in progress) the engine used to stay on "확인 중"
+    // forever. A missing callback now fails with gesture_timed_out so the current screen is read again.
+    internal suspend fun gesture(path: Path, duration: Long, beforeTap: () -> Unit = {}) {
         val gesture = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, duration)).build()
-        if (!c.isActive) return@suspendCancellableCoroutine
-        beforeTap()
-        if (!dispatchGesture(gesture, object : GestureResultCallback() {
-            override fun onCompleted(g: GestureDescription?) { if (c.isActive) c.resume(Unit) }
-            override fun onCancelled(g: GestureDescription?) { if (c.isActive) c.resumeWithException(ManualAction(R.string.gesture_interrupted)) }
-        }, null) && c.isActive) c.resumeWithException(ManualAction(R.string.gesture_failed))
+        val completed = withTimeoutOrNull(GESTURE_RESULT_TIMEOUT_MS) {
+            suspendCancellableCoroutine<Boolean> { c ->
+                if (!c.isActive) return@suspendCancellableCoroutine
+                beforeTap()
+                if (!dispatchGesture(gesture, object : GestureResultCallback() {
+                        override fun onCompleted(g: GestureDescription?) { if (c.isActive) c.resume(true) }
+                        override fun onCancelled(g: GestureDescription?) { if (c.isActive) c.resume(false) }
+                    }, null) && c.isActive) c.resume(false)
+            }
+        } ?: throw ManualAction(R.string.gesture_timed_out)
+        if (!completed) throw ManualAction(R.string.gesture_interrupted)
     }
 
     @androidx.annotation.RequiresApi(30)
     internal suspend fun captureAppWindow(windowId: Int, wholeDisplay: Boolean = false): Bitmap? =
+        withTimeoutOrNull(SCREENSHOT_TIMEOUT_MS) { captureAppWindowNow(windowId, wholeDisplay) }
+
+    @androidx.annotation.RequiresApi(30)
+    private suspend fun captureAppWindowNow(windowId: Int, wholeDisplay: Boolean = false): Bitmap? =
         suspendCancellableCoroutine<Bitmap?> { c ->
             val callback = object : TakeScreenshotCallback {
                 override fun onSuccess(s: ScreenshotResult) {

@@ -288,6 +288,14 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
             ledger("done")
             return false
         }
+        if (directSession && e.resource == R.string.gesture_timed_out) {
+            // Android never answered dispatchGesture. No text or tap result is assumed: read the
+            // current screen again and give the next turn back instead of staying on 확인 중.
+            takingAction = false
+            ledger("observing")
+            directRetryHint = t(R.string.direct_gesture_timeout)
+            return true
+        }
         val stalePicture = pictureTap && e.resource in setOf(R.string.pointer_frame_expired,
             R.string.pointer_frame_unavailable, R.string.pointer_changed)
         if (directSession && (e is PointerBlocked || stalePicture)) {
@@ -334,7 +342,7 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
             report("CANCELLED",t(R.string.direct_local_reason,t(e.resource)))
             ledger("done")
             return false
-        } else ask(t(e.resource), operatorMayAnswer = e.resource == R.string.gesture_interrupted)
+        } else ask(t(e.resource), operatorMayAnswer = e.resource in setOf(R.string.gesture_interrupted, R.string.gesture_timed_out))
         return true
     }
 

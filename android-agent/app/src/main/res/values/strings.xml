@@ -137,6 +137,7 @@
     <string name="no_field">Choose an editable field.</string>
     <string name="gesture_interrupted">The gesture was interrupted.</string>
     <string name="gesture_failed">The gesture could not start.</string>
+    <string name="gesture_timed_out">No answer came back for the gesture. It was stopped.</string>
     <string name="secure_window">Secure window. Continue on the worker.</string>
     <string name="job_timeout">The job deadline passed.</string>
     <string name="relay_error">Relay error</string>
@@ -413,6 +414,7 @@
     <string name="selected_other_field">The cursor is in a different field. No body text was sent. Open the current phone screen to locate the paragraph.</string>
     <string name="selected_same_buffer">The keyboard returned the same text at the title and at the chosen line. No text was sent. Open the current phone screen to see whether the paragraph is in edit mode.</string>
     <string name="direct_enter">Sent the focused editor’s keyboard action.</string>
+    <string name="direct_gesture_timeout">The phone did not confirm the action in time. The current screen was read again.</string>
     <string name="direct_delete">Deleting characters before the post body cursor.</string>
     <string name="direct_replace">Replacing the phrase before the post body cursor.</string>
     <string name="direct_key">Pressing a key at the post body cursor.</string>

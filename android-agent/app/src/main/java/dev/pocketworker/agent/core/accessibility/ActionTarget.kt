@@ -98,7 +98,18 @@ internal fun Observation.clearCenter(id: String): Boolean {
     return clearPoint(id, rect.centerX(), rect.centerY())
 }
 
+// Paths start with the window prefix: "r" for the active window and "r~N" for another window
+// of the same app that was walked with the observation. A window with a higher layer draws above.
+private fun windowPrefix(path: String) = path.substringBefore('.')
+
 private fun Observation.drawsAbove(id: String, other: String): Boolean {
+    val here = windowPrefix(id)
+    val there = windowPrefix(other)
+    if (here != there) {
+        val front = windowOrder[here] ?: return false
+        val back = windowOrder[there] ?: return false
+        return front > back
+    }
     var index=0
     while (index<id.length && index<other.length && id[index]==other[index]) index++
     val parentEnd=id.lastIndexOf('.',index-1)

@@ -78,8 +78,10 @@ private fun AgentAccessibilityService.pointerGeometry(o: Observation): PreviewGe
     val screen = Rect(0,0,size.x,size.y)
     val window = Rect().also(app::getBoundsInScreen)
     val layers=all.filter { it.displayId==app.displayId }.sortedBy { it.layer }
+    // Another window of the same app drawn above this one (a popup menu or a floating editor
+    // toolbar) belongs in the picture too, so its buttons are visible and can be tapped.
     val related=layers.filter { it.type==AccessibilityWindowInfo.TYPE_APPLICATION && it.id!=app.id &&
-        it.root?.packageName?.toString()==o.pkg && !window.contains(Rect().also(it::getBoundsInScreen)) }
+        it.root?.packageName?.toString()==o.pkg && !Rect().also(it::getBoundsInScreen).isEmpty }
     val whole=Build.VERSION.SDK_INT==33 || related.isNotEmpty()
     val visible=Region(window)
     if (whole) {

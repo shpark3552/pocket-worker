@@ -1,7 +1,7 @@
 import { requestPreview, receivePreview } from "./pointer-preview.js";
 import { attachMirror, endMirror, revokeMirror, signalMirror } from "./mirror.js";
 import { migrateDelegates, manage, authorization, budget, delegateView, serveDelegate } from "./delegates.js";
-import { readTurn, sessionRoute, submitAction } from "./direct-control.js";
+import { CANCEL_GRACE_MS, cancelDue, readTurn, sessionRoute, submitAction } from "./direct-control.js";
 import { DurableObject } from "cloudflare:workers";
 import { Usage, nextReset } from "./usage.js";
 import { DAY, DIRECT_SESSION_LIFETIME, JOB_LIFETIME, PHOTO_LIMIT, PHOTO_TYPES, TERMINAL, Fault, bodyText, check, failure, fields, id, json, parse, photoName, photoSignature, string } from "./common.js";
@@ -46,7 +46,12 @@ function due(job) {
   if (TERMINAL.has(job.state)) return job.updated + DAY;
   const expires = job.pending?.expiresAt || job.control?.expiresAt || job.directTurn?.expiresAt;
   if (expires) return Math.min(job.deadline ?? Infinity, Date.parse(expires));
-  if (job.state === "CANCEL_REQUESTED" && job.deadline === null) return job.updated + 30_000;
+  if (job.state === "CANCEL_REQUESTED") {
+    // Stopping a direct session must not wait indefinitely for a phone that is stuck confirming
+    // an action. After a short grace the job ends so the device is free for a new session.
+    if (isDirect(job)) return cancelDue(job) ?? job.updated + CANCEL_GRACE_MS;
+    if (job.deadline === null) return job.updated + 30_000;
+  }
   return job.deadline ?? 0;
 }
 
@@ -174,8 +179,12 @@ export class OwnerRelay extends DurableObject {
   expire(row, now) {
     if (!row) return null;
     const job = JSON.parse(row.data);
-    if (row.due === 0 || row.due > now) return job;
-    if (!row.active || row.due + DAY <= now) {
+    // Rows written before the cancel grace existed still use the session deadline as their due time,
+    // so a pending stop request is also finished here once its grace period has passed.
+    const graceEnd = cancelDue(job);
+    const dueAt = graceEnd !== null && isDirect(job) ? Math.min(row.due || Infinity, graceEnd) : row.due;
+    if (dueAt === 0 || dueAt > now) return job;
+    if (!row.active || dueAt + DAY <= now) {
       this.sql.exec("DELETE FROM jobs WHERE id=?", job.id);
       return null;
     }
@@ -187,8 +196,13 @@ export class OwnerRelay extends DurableObject {
       phrase(job,"The job or approval expired.","작업 또는 응답 기한이 지났습니다.");
     delete job.recovery;
     const stopping = job.state === "CANCEL_REQUESTED";
-    transition(job, (uncertain || stopping && job.directInFlight) ? "OUTCOME_UNKNOWN" : stopping ? "CANCELLED" : "EXPIRED",
-      stopping ? phrase(job,"Direct control stopped.","직접 제어를 중지했어요.") : message, row.due);
+    // A stop request that ran out of time while an action was on its way to the phone leaves its
+    // outcome unknown; otherwise the stop is simply complete.
+    const inFlight = Boolean(job.directInFlight || job.checkLastAction);
+    delete job.directInFlight;
+    delete job.pointerReceipt;
+    transition(job, (uncertain || stopping && inFlight) ? "OUTCOME_UNKNOWN" : stopping ? "CANCELLED" : "EXPIRED",
+      stopping ? phrase(job,"Direct control stopped.","직접 제어를 중지했어요.") : message, dueAt);
     this.write(job);
     this.notifyControllers(job);
     if (waitingForApproval || isDirect(job)) {
@@ -351,7 +365,7 @@ export class OwnerRelay extends DurableObject {
           await this.cancel(active,now);
           return json({closing:true},202);
         }
-        if(active.state==="CANCEL_REQUESTED" && active.switchRequest && (sameChannel || active.switchRequest===requestId)) return json({closing:true},202);
+        if(active.state==="CANCEL_REQUESTED" && ((active.switchRequest && (sameChannel || active.switchRequest===requestId)) || (isDirect(active) && owns(active)))) return json({closing:true},202);
         check(owns(active) && isDirect(active) && active.state!=="CANCEL_REQUESTED",409,"DEVICE_BUSY");
         if(!active.directSession) {active.directSession=true;this.write(active);}
         return json(delegateView(active,now));
@@ -468,6 +482,7 @@ export class OwnerRelay extends DurableObject {
   async cancel(job,now) {
     if (!TERMINAL.has(job.state) && job.state !== "CANCEL_REQUESTED") {
       job.pending=null;job.control={type:"CANCEL"};
+      job.cancelRequestedAt=now;
       transition(job,"CANCEL_REQUESTED",phrase(job,"Stop requested.","중지 요청"),now);
       if ((job.recovery || job.deadline===null) && !this.socket(job.deviceId)) await this.disconnectDirect(job,now,false);
       else { await this.save(job);this.deliver(job); }

@@ -10,13 +10,22 @@ export function sessionRoute(path,method) {
 export const turnAvailable = (turn, now) => Boolean(turn && (turn.expiresAt === null || Date.parse(turn.expiresAt) > now));
 
 const nodeId = value => {
-  check(typeof value === "string" && /^r(?:\.\d{1,3}){0,25}$/.test(value),400,"INVALID_CONTROL");
+  check(typeof value === "string" && /^r(?:~\d{1,2})?(?:\.\d{1,3}){0,25}$/.test(value),400,"INVALID_CONTROL");
   return value;
 };
 
 // Precise keys at the body cursor: line breaks, deletions and caret movement.
 const cursorKeys = new Set(["ENTER","BACKSPACE","DELETE","LEFT","RIGHT","UP","DOWN"]);
 export const BODY_TEXT_LIMIT = 4000;
+// A stop request must not stay locked on a phone that never answers (for example while the
+// accessibility gesture callback is lost). After this grace the stop finishes without the phone.
+export const CANCEL_GRACE_MS = 12_000;
+export function cancelDue(job) {
+  if (!job || job.state !== "CANCEL_REQUESTED") return null;
+  const requested = job.cancelRequestedAt ?? job.updated;
+  if (!Number.isFinite(requested)) return null;
+  return Math.min(job.deadline ?? Infinity, requested + CANCEL_GRACE_MS);
+}
 
 export function readTurn(raw, now, deadline, phone=false, operator=false, editorTools=false) {
   fields(raw,phone?["turnId","inApp","controls","text","currentApp","apps","bodyInput","editText","retryBodyTurnId","inspectBodyTurnId","pointer","pointText","enterKey"]:["turnId","inApp","controls","text"]);

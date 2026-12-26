@@ -137,6 +137,7 @@
     <string name="no_field">입력 필드를 지정해 주세요.</string>
     <string name="gesture_interrupted">제스처가 중단되었습니다.</string>
     <string name="gesture_failed">제스처를 시작할 수 없습니다.</string>
+    <string name="gesture_timed_out">동작 응답이 오지 않아 기다리기를 멈췄어요.</string>
     <string name="secure_window">보안 창입니다. 공기계에서 직접 처리해 주세요.</string>
     <string name="job_timeout">작업 기한이 지났습니다.</string>
     <string name="relay_error">Relay 오류</string>
@@ -412,6 +413,7 @@
     <string name="selected_other_field">다른 입력칸에 커서가 있어 본문을 보내지 않았어요. 현재 공기계 화면에서 글을 넣으려는 문단을 확인해 주세요.</string>
     <string name="selected_same_buffer">제목과 선택한 줄에서 키보드가 같은 내용을 돌려줘 글을 보내지 않았어요. 현재 공기계 화면에서 본문 편집이 열렸는지 확인해 주세요.</string>
     <string name="direct_enter">현재 입력칸에 이동·검색 또는 Enter 키를 보냈어요.</string>
+    <string name="direct_gesture_timeout">동작 확인 응답이 없어 현재 화면을 다시 읽었어요.</string>
     <string name="tap_unconfirmed">터치 결과를 확인하지 못했어요. 다시 누르기 전에 공기계 화면을 확인하세요.</string>
     <string name="direct_delete">본문 커서 앞의 글자를 지웁니다.</string>
     <string name="direct_replace">본문 커서 앞의 문구를 바꿉니다.</string>
