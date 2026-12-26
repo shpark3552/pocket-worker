@@ -30,8 +30,7 @@ const RELEASE_APK_PREFIX = `https://github.com/${RELEASE_REPO}/releases/download
 const RELEASE_TTL_MS = 300_000;
 let releaseCache = { at: 0, body: null };
 
-async function fetchRelease() {
-  const headers = { "Accept": "application/vnd.github+json", "User-Agent": "pocket-worker-relay", "X-GitHub-Api-Version": "2022-11-28" };
+async function fetchReleaseFromApi(headers) {
   const list = await fetch(`https://api.github.com/repos/${RELEASE_REPO}/releases?per_page=10`, { headers });
   if (!list.ok) throw new Error("github releases " + list.status);
   const releases = await list.json();
@@ -60,6 +59,47 @@ async function fetchRelease() {
       publishedAt: rel.published_at || null, notes: String(rel.body || "").slice(0, 800) };
   }
   return null;
+}
+
+// GitHub's REST API allows 60 unauthenticated requests per hour per IP and Cloudflare Workers share
+// egress IPs, so the API often answers 403 (rate limited). The releases atom feed has no such limit,
+// lists prereleases too, and every build publishes release.json next to the APK, so the tag from the
+// feed is enough to build the same answer.
+async function fetchReleaseFromFeed() {
+  const feed = await fetch(`https://github.com/${RELEASE_REPO}/releases.atom`, { headers: { "Accept": "application/atom+xml", "User-Agent": "pocket-worker-relay" } });
+  if (!feed.ok) throw new Error("github releases feed " + feed.status);
+  const xml = await feed.text();
+  for (const entry of xml.split("<entry>").slice(1)) {
+    const link = /<link[^>]*href="https:\/\/github\.com\/shpark3552\/pocket-worker\/releases\/tag\/(v\d+\.\d+\.\d+(?:-(?:beta|alpha|rc)\.\d+)?)"/.exec(entry);
+    if (!link) continue;
+    const tag = link[1];
+    const assetBase = `${RELEASE_APK_PREFIX}${tag}/`;
+    let manifest = null;
+    try {
+      const res = await fetch(`${assetBase}release.json`, { headers: { "User-Agent": "pocket-worker-relay" }, redirect: "follow" });
+      if (res.ok) manifest = await res.json();
+    } catch { manifest = null; }
+    if (!manifest || typeof manifest.apk !== "string" || typeof manifest.sha256 !== "string") continue;
+    const apkName = String(manifest.apk).replace(/[^0-9A-Za-z._-]/g, "");
+    const sha256 = String(manifest.sha256).toLowerCase();
+    const beta = /-(?:beta|alpha|rc)\.(\d+)$/.exec(tag);
+    const versionName = typeof manifest.versionName === "string" && manifest.versionName ? manifest.versionName : tag.slice(1);
+    const versionCode = Number.isSafeInteger(manifest.versionCode) ? manifest.versionCode : beta ? Number(beta[1]) : 0;
+    if (!apkName.endsWith(".apk") || !/^[0-9a-f]{64}$/.test(sha256) || !(versionCode > 0)) continue;
+    const size = Number.isFinite(manifest.size) ? manifest.size : 0;
+    const published = /<updated>([^<]+)<\/updated>/.exec(entry);
+    return { versionName, versionCode, tag, apkUrl: assetBase + apkName, size, sha256,
+      publishedAt: published ? published[1] : null, notes: "" };
+  }
+  return null;
+}
+
+async function fetchRelease() {
+  const headers = { "Accept": "application/vnd.github+json", "User-Agent": "pocket-worker-relay", "X-GitHub-Api-Version": "2022-11-28" };
+  let viaApi = null;
+  try { viaApi = await fetchReleaseFromApi(headers); } catch { viaApi = null; }
+  if (viaApi) return viaApi;
+  return await fetchReleaseFromFeed();
 }
 
 function releaseResponse(body) {
