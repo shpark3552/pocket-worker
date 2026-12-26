@@ -415,5 +415,8 @@
     <string name="direct_enter">Sent the focused editor’s keyboard action.</string>
     <string name="direct_delete">Deleting characters before the post body cursor.</string>
     <string name="direct_replace">Replacing the phrase before the post body cursor.</string>
+    <string name="direct_key">Pressing a key at the post body cursor.</string>
+    <string name="direct_move">Moving the post body cursor to the phrase.</string>
+    <string name="direct_select">Selecting a phrase in the post body.</string>
     <string name="edit_not_found">The phrase to replace is not right before the cursor. No text was changed. Place the cursor just after the phrase and try again.</string>
 </resources>

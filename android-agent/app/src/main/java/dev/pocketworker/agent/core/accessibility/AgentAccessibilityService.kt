@@ -335,7 +335,7 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
             if (!phoneOperator || o.cursorBody == null || o.operatorNeedsOwner(action, null)) throw ScreenChanged()
             return null
         }
-        if (type == "DELETE_CHARS" || type == "REPLACE_TEXT") {
+        if (type in setOf("DELETE_CHARS", "REPLACE_TEXT", "KEY", "MOVE_CURSOR", "SELECT_TEXT")) {
             if (!phoneOperator || o.cursorBody == null || o.operatorNeedsOwner(action, null)) throw ScreenChanged()
             return null
         }
@@ -562,6 +562,18 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
             "REPLACE_TEXT" -> {
                 if (!phoneOperator || Build.VERSION.SDK_INT < 33 || !currentView.sameCursorComposer(o, true)) changed()
                 editCursorBody(currentView, find = live.getString("find"), replace = live.getString("replace"))
+            }
+            "KEY" -> {
+                if (!phoneOperator || Build.VERSION.SDK_INT < 33 || !currentView.sameCursorComposer(o, true)) changed()
+                pressCursorKey(currentView, live.getString("key"))
+            }
+            "MOVE_CURSOR" -> {
+                if (!phoneOperator || Build.VERSION.SDK_INT < 33 || !currentView.sameCursorComposer(o, true)) changed()
+                moveCursorToPhrase(currentView, live.getString("find"), live.optBoolean("before"))
+            }
+            "SELECT_TEXT" -> {
+                if (!phoneOperator || Build.VERSION.SDK_INT < 33 || !currentView.sameCursorComposer(o, true)) changed()
+                selectBodyPhrase(currentView, live.getString("find"))
             }
             "TYPE" -> {
                 val requestedId=intendedNodeId(live,currentView) ?: changed()

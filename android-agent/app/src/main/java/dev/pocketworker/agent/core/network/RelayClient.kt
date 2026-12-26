@@ -42,6 +42,7 @@ private class SocketEvents : WebSocketListener() {
     val opened = CompletableDeferred<Int>()
     val messages = Channel<String>(32)
     val renewing = AtomicBoolean(false)
+    @Volatile var lastInbound = 0L
     @Volatile private var closing: SocketClosed? = null
 
     fun end(error: IOException) {
@@ -49,9 +50,13 @@ private class SocketEvents : WebSocketListener() {
         messages.close(error)
     }
 
-    override fun onOpen(webSocket: WebSocket, response: Response) { opened.complete(response.code) }
+    override fun onOpen(webSocket: WebSocket, response: Response) {
+        lastInbound = SystemClock.elapsedRealtime()
+        opened.complete(response.code)
+    }
 
     override fun onMessage(webSocket: WebSocket, text: String) {
+        lastInbound = SystemClock.elapsedRealtime()
         if (text != "pong" && (text.length > 24576 || messages.trySend(text).isFailure)) {
             end(IOException(tr(R.string.buffer_full)))
             webSocket.cancel()
@@ -92,7 +97,7 @@ internal class RelayClient(private val api: RelayApi, private val role: String =
     private fun request(url: String, token: String) = Request.Builder().url(url).apply {
         if (role == "worker") {
             header("X-Pocket-Version", BuildConfig.VERSION_NAME)
-            header("X-Pocket-Direct-Steps", "50")
+            header("X-Pocket-Direct-Steps", "200")
             for (feature in listOf("Direct", "Phone-Control", "Operator", "Resume", "Persistent", "Editor")) {
                 header("X-Pocket-" + feature, "1")
             }
@@ -148,6 +153,30 @@ internal class RelayClient(private val api: RelayApi, private val role: String =
                             events.renewing.set(true)
                             ws.close(1000, "renew session")
                         }
+                        // Application heartbeat: the relay answers {"type":"PING"} with PONG through the
+                        // hibernating Durable Object, so a dead mobile socket is noticed within a minute
+                        // and the status chip no longer shows a stale connection.
+                        val heartbeat = launch {
+                            while (isActive) {
+                                delay(25_000)
+                                if (System.currentTimeMillis() >= expiry - 20_000) {
+                                    events.renewing.set(true)
+                                    ws.close(1000, "renew session")
+                                    break
+                                }
+                                if (events.lastInbound != 0L && SystemClock.elapsedRealtime() - events.lastInbound >= 80_000) {
+                                    events.end(IOException("Heartbeat timed out"))
+                                    ws.cancel()
+                                    break
+                                }
+                                val sent = try { ws.send("{\"type\":\"PING\"}") } catch (_: Exception) { false }
+                                if (!sent) {
+                                    events.end(IOException("Heartbeat send failed"))
+                                    ws.cancel()
+                                    break
+                                }
+                            }
+                        }
                         try {
                             val code = withTimeoutOrNull(45_000) { events.opened.await() }
                                 ?: throw SocketTimeoutException("WebSocket upgrade timed out after 45s")
@@ -160,6 +189,7 @@ internal class RelayClient(private val api: RelayApi, private val role: String =
                         } finally {
                             watch?.cancel()
                             renewal.cancel()
+                            heartbeat.cancel()
                             state(false, null)
                         }
                     }

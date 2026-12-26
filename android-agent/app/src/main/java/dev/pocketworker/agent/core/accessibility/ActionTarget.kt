@@ -132,7 +132,7 @@ internal fun revalidateAction(action: JSONObject, before: Observation, now: Obse
     val type = action.getString("type")
     if (type == "LAUNCH_APP") return action
     if (before.pkg.isEmpty() || before.pkg != now.pkg || before.window != now.window) throw ScreenChanged()
-    if (type == "TYPE_BODY" || type == "DELETE_CHARS" || type == "REPLACE_TEXT") {
+    if (type in setOf("TYPE_BODY", "DELETE_CHARS", "REPLACE_TEXT", "KEY", "MOVE_CURSOR", "SELECT_TEXT")) {
         if (now.cursorBody == null || !now.sameCursorComposer(before, true)) throw ScreenChanged()
         return action
     }

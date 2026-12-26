@@ -118,7 +118,7 @@ test("device-code login replaces the old identity and opens only direct phone co
   const turnId=randomUUID();
   report(job.commandId,"RUNNING",1,{directTurn:{turnId,inApp:true,currentApp:"Blog",controls:[{id:"r.1",kind:"tap",label:"등록"}],text:[]}});
   await take("ACK");
-  const bodyAction={type:"TYPE_BODY",text:"글".repeat(1997)+"\n📝"};
+  const bodyAction={type:"TYPE_BODY",text:"글".repeat(3997)+"\n📝"};
   assert.equal((await data(post(path+"/actions",{turnId,action:bodyAction},controller),409)).code,"CONTROL_NOT_OFFERED");
   const act={turnId,action:{type:"CLICK",nodeId:"r.1"}};
   assert.equal((await post(path+"/actions",act,first)).status,404);
@@ -302,6 +302,20 @@ test("cursor input requires a current in-app phone operator turn", async ()=>{
   assert.throws(()=>readTurn({...view,editText:false},now,now+60000,true,true));
 });
 
+test("photo names and signatures stay inside the gallery folder", async ()=>{
+  const {photoName,photoSignature}=await import("../src/common.js");
+  assert.equal(photoName("IMG_1620.jpg","image/jpeg"),"IMG_1620.jpg");
+  assert.equal(photoName("IMG_1620","image/jpeg"),"IMG_1620.jpg");
+  assert.equal(photoName("../../etc/passwd.png","image/png"),"....etcpasswd.png");
+  assert.equal(photoName("","image/webp"),"photo.webp");
+  assert.ok(!photoName("a/b\\c.jpg","image/jpeg").includes("/"));
+  assert.equal(photoSignature("image/jpeg",new Uint8Array([0xff,0xd8,0xff,0xe0])),true);
+  assert.equal(photoSignature("image/jpeg",new Uint8Array([0x89,0x50,0x4e,0x47,0,0,0,0,0])),false);
+  assert.equal(photoSignature("image/png",new Uint8Array([0x89,0x50,0x4e,0x47,0,0,0,0,0])),true);
+  assert.equal(photoSignature("image/webp",new Uint8Array([0x52,0x49,0x46,0x46,0,0,0,0,0x57,0x45,0x42,0x50,0])),true);
+  assert.equal(photoSignature("image/svg+xml",new Uint8Array(20)),false);
+});
+
 test("cursor text edit actions are bounded", async ()=>{
   const {readAction}=await import("../src/direct-control.js");
   assert.deepEqual(readAction({type:"DELETE_CHARS",count:3}),{type:"DELETE_CHARS",count:3});
@@ -314,4 +328,19 @@ test("cursor text edit actions are bounded", async ()=>{
   assert.throws(()=>readAction({type:"REPLACE_TEXT",find:"",replace:"x"}));
   assert.throws(()=>readAction({type:"REPLACE_TEXT",find:"x",replace:"y".repeat(2001)}));
   assert.throws(()=>readAction({type:"REPLACE_TEXT",find:"x",replace:5}));
+  assert.deepEqual(readAction({type:"KEY",key:"ENTER"}),{type:"KEY",key:"ENTER"});
+  assert.deepEqual(readAction({type:"KEY",key:"BACKSPACE"}),{type:"KEY",key:"BACKSPACE"});
+  assert.deepEqual(readAction({type:"MOVE_CURSOR",find:"공기밥 1,000원"}),{type:"MOVE_CURSOR",find:"공기밥 1,000원"});
+  assert.deepEqual(readAction({type:"MOVE_CURSOR",find:"주류",before:true}),{type:"MOVE_CURSOR",find:"주류",before:true});
+  assert.deepEqual(readAction({type:"SELECT_TEXT",find:"한눈 요약"}),{type:"SELECT_TEXT",find:"한눈 요약"});
+  for(const key of ["ENTER","BACKSPACE","DELETE","LEFT","RIGHT","UP","DOWN"]) assert.equal(readAction({type:"KEY",key}).key,key);
+  assert.throws(()=>readAction({type:"KEY",key:"F1"}));
+  assert.throws(()=>readAction({type:"KEY",key:""}));
+  assert.throws(()=>readAction({type:"KEY",key:"ENTER",nodeId:"r.1"}));
+  assert.throws(()=>readAction({type:"MOVE_CURSOR",find:""}));
+  assert.throws(()=>readAction({type:"MOVE_CURSOR",find:"x",before:false}));
+  assert.throws(()=>readAction({type:"SELECT_TEXT",find:"x",before:true}));
+  assert.throws(()=>readAction({type:"SELECT_TEXT",find:"x".repeat(201)}));
+  assert.equal(readAction({type:"TYPE_BODY",text:"가".repeat(4000)}).text.length,4000);
+  assert.throws(()=>readAction({type:"TYPE_BODY",text:"가".repeat(4001)}));
 });

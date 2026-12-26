@@ -303,7 +303,7 @@ internal fun Observation.operatorNeedsOwner(action: JSONObject, label: String?):
         "POINTER_TAP" -> !bodyImeAllowed || body.optBoolean("truncated") && !body.optBoolean("previewChecked")
         "TYPE_AT_POINT" -> body.optBoolean("truncated") || !bodyImeAllowed
         "ENTER" -> !bodyImeAllowed
-        "TYPE_BODY", "DELETE_CHARS", "REPLACE_TEXT" -> cursorBody == null
+        "TYPE_BODY", "DELETE_CHARS", "REPLACE_TEXT", "KEY", "MOVE_CURSOR", "SELECT_TEXT" -> cursorBody == null
         "TYPE" -> {
             val field = nodes[id] ?: return true
             if (id == bodyAnchor?.id) return false

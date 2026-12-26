@@ -19,11 +19,21 @@ const words={
   processing:["Waiting for the phone to confirm this action.","공기계에서 이번 동작을 확인하고 있어요."],
   switching:["Reading the newly opened app.","전환된 앱의 화면을 읽고 있어요."],
   unconfirmed:["Result unconfirmed. Refresh before trying again.","결과를 확인하지 못했어요. 다시 누르기 전에 상태를 새로고침하세요."],
-  network:["Could not reach the relay. Refresh to retry.","중계 서버에 연결하지 못했어요. 새로고침으로 다시 시도하세요."]};
+  network:["Could not reach the relay. Refresh to retry.","중계 서버에 연결하지 못했어요. 새로고침으로 다시 시도하세요."],
+  photoTitle:["Send photos to the tablet gallery","태블릿 갤러리로 사진 보내기"],
+  photoHint:["Photos are saved on the spare phone in Pictures/PocketWorker, so the newest appear first in the app photo picker.","사진은 공기계의 Pictures/PocketWorker에 저장되어 앱 사진 선택기 맨 위에 뜨습니다."],
+  photoSend:["Send to spare phone","사진 보내기"],
+  photoSending:["Sending","보내는 중"],
+  photoSent:["Sent","보냈어요"],
+  photoSaved:["Saved to gallery","갤러리에 저장됨"],
+  photoQueued:["Waiting for the spare phone","공기계 연결 대기"],
+  photoFailed:["Photo failed","사진 전송 실패"],
+  photoPick:["Choose photos first.","먼저 사진을 고르세요."]};
 let lang;try{lang=localStorage.getItem("pw-lang");}catch{}
 if(!["en","ko"].includes(lang))lang=navigator.language.toLowerCase().startsWith("ko")?"ko":"en";
 const t=key=>words[key][lang==="ko"?1:0];
 let token="",connected=false,busy=false,devices=[],selected="",app=null,phone=false,job=null,requestId="",closing=false,offset=0,retryAt=0;
+let photoBusy=false,photos=[];
 const now=()=>Date.now()+offset;
 const note=message=>{el("notice").textContent=message;};
 const active=()=>job && !terminal.has(job.state);
@@ -85,6 +95,8 @@ async function nextScreen(opening=false){
 async function openSession(){
   if(!selectedDevice())return;
   requestId ||= crypto.randomUUID();
+  // Show the latest photos for this phone when a session opens.
+  if(phone) refreshPhotos().catch(()=>{});
   const payload={deviceId:selected,requestId,language:lang};
   let result=await api(base,payload);
   for(const delay of [800,1800,3200]){
@@ -178,7 +190,70 @@ function draw(){
   el("history").replaceChildren(...(job?.history||[]).map(h=>{const item=document.createElement("li");item.textContent=h.step+" · "+h.display_status;return item;}));
   el("start").hidden=!connected || !selected || !job || !!active() || closing;el("start").disabled=busy || selectedDevice()?.connection==="offline";
   el("refresh").disabled=busy || !connected;el("cancel").disabled=busy || !active() || job?.state==="CANCEL_REQUESTED";
+  const photoPanel=el("photo-panel");
+  if(photoPanel){
+    photoPanel.hidden=!connected || !phone || !personal;
+    el("photo-send").disabled=busy || photoBusy || !el("photo-file").files.length;
+    renderPhotos();
+  }
 }
+const photoOrigin=()=>base.replace(/\/v1\/direct-sessions$/,"");
+function photoAuth(extra={}){return personal?{...extra}:{...extra,Authorization:"Bearer "+token};}
+async function uploadPhoto(deviceId,file){
+  const mime=(file.type||"").toLowerCase();
+  if(!["image/jpeg","image/png","image/webp","image/gif"].includes(mime))throw Object.assign(Error(t("photoFailed")),{code:"PHOTO_TYPE"});
+  const r=await fetch(photoOrigin()+"/v1/photos?deviceId="+encodeURIComponent(deviceId)+"&name="+encodeURIComponent(file.name)+"&mime="+encodeURIComponent(mime),
+    {method:"POST",credentials:personal?"same-origin":"omit",cache:"no-store",referrerPolicy:"no-referrer",headers:photoAuth({"Content-Type":mime}),body:file});
+  const data=await r.json().catch(()=>({}));
+  if(!r.ok)throw Object.assign(Error(t("photoFailed")+(data.code?" · "+data.code:"")),{code:data.code,status:r.status});
+  return data;
+}
+async function refreshPhotos(){
+  if(!connected || !phone || !selected)return;
+  const r=await fetch(photoOrigin()+"/v1/photos?deviceId="+encodeURIComponent(selected),{credentials:personal?"same-origin":"omit",cache:"no-store",headers:photoAuth()});
+  if(!r.ok)return;
+  const data=await r.json();
+  photos=Array.isArray(data.photos)?data.photos:[];
+  renderPhotos();
+}
+function renderPhotos(){
+  const list=el("photo-list");
+  if(!list)return;
+  const items=photos.map(p=>{
+    const li=document.createElement("li");
+    const state=p.state==="saved"?t("photoSaved"):p.state==="failed"?t("photoFailed")+(p.reason?" · "+p.reason:""):p.state==="queued"?t("photoQueued"):t("photoSent");
+    li.textContent=p.name+" · "+state;
+    return li;
+  });
+  list.replaceChildren(...items);
+}
+async function waitForPhotos(){
+  for(let i=0;i<15;i++){
+    await wait(2500);
+    await refreshPhotos();
+    if(photos.length && photos.slice(0,9).every(p=>p.state==="saved"||p.state==="failed"))break;
+  }
+}
+el("photo-file").onchange=()=>draw();
+el("photo-send").onclick=()=>run(async()=>{
+  const files=[...el("photo-file").files];
+  if(!files.length){note(t("photoPick"));return;}
+  if(!selected)return;
+  photoBusy=true;draw();
+  try{
+    let ok=0;
+    for(const file of files){
+      note(t("photoSending")+" · "+file.name);
+      try{await uploadPhoto(selected,file);ok++;}
+      catch(e){note(e.message);}
+    }
+    el("photo-file").value="";
+    note(t("photoSent")+" · "+ok+" / "+files.length);
+    await refreshPhotos();
+    photoBusy=false;draw();
+    waitForPhotos().catch(()=>{});
+  }finally{photoBusy=false;draw();}
+});
 let canManage=false;
 async function connect(){
   await loadDevices();

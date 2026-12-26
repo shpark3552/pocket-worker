@@ -14,6 +14,10 @@ const nodeId = value => {
   return value;
 };
 
+// Precise keys at the body cursor: line breaks, deletions and caret movement.
+const cursorKeys = new Set(["ENTER","BACKSPACE","DELETE","LEFT","RIGHT","UP","DOWN"]);
+export const BODY_TEXT_LIMIT = 4000;
+
 export function readTurn(raw, now, deadline, phone=false, operator=false, editorTools=false) {
   fields(raw,phone?["turnId","inApp","controls","text","currentApp","apps","bodyInput","editText","retryBodyTurnId","inspectBodyTurnId","pointer","pointText","enterKey"]:["turnId","inApp","controls","text"]);
   check(typeof raw.inApp==="boolean" && Array.isArray(raw.controls) && raw.controls.length<=32 &&
@@ -43,15 +47,28 @@ export function readAction(input) {
   const type=input?.type;
   switch(type) {
     case "CLICK": fields(input,["type","nodeId"]); return {type,nodeId:nodeId(input.nodeId)};
-    case "TYPE": fields(input,["type","nodeId","text"]); return {type,nodeId:nodeId(input.nodeId),text:string(input.text,2000)};
+    case "TYPE": fields(input,["type","nodeId","text"]); return {type,nodeId:nodeId(input.nodeId),text:string(input.text,BODY_TEXT_LIMIT)};
+    case "KEY": fields(input,["type","key"]);
+      check(typeof input.key==="string" && cursorKeys.has(input.key),400,"INVALID_KEY");
+      return {type,key:input.key};
+    case "MOVE_CURSOR": {
+      fields(input,["type","find","before"]);
+      const find=string(input.find,200);
+      check(input.before===undefined || input.before===true,400,"INVALID_FIELDS");
+      return {type,find,...(input.before?{before:true}:{})};
+    }
+    case "SELECT_TEXT": {
+      fields(input,["type","find"]);
+      return {type,find:string(input.find,200)};
+    }
     case "TYPE_AT_POINT":
     case "POINTER_TAP":
     case "TYPE_BODY": {
       const body = type !== "POINTER_TAP";
-      if (type==="TYPE_BODY" && input.previewId === undefined) { fields(input,["type","text"]); return {type,text:string(input.text,2000)}; }
+      if (type==="TYPE_BODY" && input.previewId === undefined) { fields(input,["type","text"]); return {type,text:string(input.text,BODY_TEXT_LIMIT)}; }
       fields(input,body?["type","text","previewId","x","y"]:["type","previewId","x","y"]);
       check([input.x,input.y].every(n=>Number.isInteger(n) && n>=0 && n<=9999),400,"INVALID_POINT");
-      return {type,previewId:id(input.previewId),x:input.x,y:input.y,...(body?{text:string(input.text,2000)}:{})};
+      return {type,previewId:id(input.previewId),x:input.x,y:input.y,...(body?{text:string(input.text,BODY_TEXT_LIMIT)}:{})};
     }
     case "SCROLL":
       fields(input,["type","dir"]);check(["UP","DOWN","LEFT","RIGHT"].includes(input.dir),400,"INVALID_DIRECTION");return {type,dir:input.dir};
@@ -98,12 +115,12 @@ export async function submitAction(relay,job,data,now) {
   if (action.type==="TYPE_AT_POINT") check(phone && job.operator && turn.pointText===true,409,"CONTROL_NOT_OFFERED");
   if (action.type==="ENTER") check(phone && job.operator && turn.enterKey===true,409,"CONTROL_NOT_OFFERED");
   if (action.type==="TYPE_BODY") check(phone && job.operator && turn.bodyInput===true,409,"CONTROL_NOT_OFFERED");
-  if (action.type==="DELETE_CHARS" || action.type==="REPLACE_TEXT") check(phone && job.operator && turn.editText===true,409,"CONTROL_NOT_OFFERED");
+  if (["DELETE_CHARS","REPLACE_TEXT","KEY","MOVE_CURSOR","SELECT_TEXT"].includes(action.type)) check(phone && job.operator && turn.editText===true,409,"CONTROL_NOT_OFFERED");
   if (action.nodeId) check(turn.controls.some(c=>c.id===action.nodeId && c.kind===(action.type==="TYPE"?"field":"tap")),409,"CONTROL_NOT_OFFERED");
   const ws=relay.socket(job.deviceId);
   const capabilities=ws?.deserializeAttachment();
   check(capabilities?.direct===true && (!phone || capabilities.phoneControl===true) && (!job.operator || capabilities.operator===true),409,"DIRECT_WORKER_UNAVAILABLE");
-  job.lastDirect={turnId,hash:actionHash,...(["TYPE_BODY","TYPE_AT_POINT","DELETE_CHARS","REPLACE_TEXT"].includes(action.type)?{bodyInput:true}:{})};
+  job.lastDirect={turnId,hash:actionHash,...(["TYPE_BODY","TYPE_AT_POINT","DELETE_CHARS","REPLACE_TEXT","KEY","MOVE_CURSOR","SELECT_TEXT"].includes(action.type)?{bodyInput:true}:{})};
   if (job.reviewer==="delegate") job.lastDirect.canRequestApproval=turn.inApp && ["CLICK","TYPE","SCROLL","BACK"].includes(action.type);
   if (action.type!=="REFRESH") delete job.checkLastAction;
   job.directInFlight=true;

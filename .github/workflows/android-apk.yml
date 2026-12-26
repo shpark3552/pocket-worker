@@ -67,7 +67,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="v${{ env.VERSION }}"
-          NOTES="Fork build of shpark3552/pocket-worker, signed with the same fork signing key as v0.1.0-beta.37. Install it over beta.37 without uninstalling or pairing again. Beta 38: cursor edits (DELETE_CHARS / REPLACE_TEXT) work after the post body is tapped even when the title field left the tree; Naver Blog app list/search cards no longer trigger the whole-screen guard; small free click/watch rewards (클릭 N원 … 혜택보기, N초 보면 +N원) are recognised; Chrome omnibox Enter/Go is offered through the text field itself when no keyboard is bound."
+          NOTES="Fork build of shpark3552/pocket-worker, signed with the same fork signing key as v0.1.0-beta.38. Install it over beta.38 without uninstalling or pairing again. Beta 39: precise keys at the post body cursor (KEY: ENTER line break, BACKSPACE, DELETE, arrow keys), MOVE_CURSOR and SELECT_TEXT by phrase; longer direct-control sessions (one hour, 200 steps) and a relaxed same-screen repeat guard while editing; photos pushed from the relay dashboard are saved into Pictures/PocketWorker so they appear first in the Naver Blog photo picker; websocket heartbeat and reconnect against stale connections. Never triggers 등록/발행."
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Pocket Worker ${{ env.VERSION }} (fork)" --prerelease --notes "$NOTES"
           else

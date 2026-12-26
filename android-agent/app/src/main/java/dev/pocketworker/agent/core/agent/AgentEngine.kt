@@ -37,7 +37,7 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
     private val phoneControl = command.optString("controlScope") == "phone"
     private val phoneOperator = phoneControl && command.optBoolean("operator")
     private val isDirect = phoneControl || directApp != null
-    private val stepLimit = if (isDirect && command.optInt("stepLimit") == 50) 50 else 20
+    private val stepLimit = command.optInt("stepLimit").let { if (isDirect && it in setOf(20, 50, 200)) it else 20 }
     private val directSession = isDirect && command.optBoolean("directSession")
     val persistentDirect = directSession && phoneOperator && command.optBoolean("persistentDirect")
     private val end: Long? = if (persistentDirect && command.has("deadline") && command.isNull("deadline")) null
@@ -174,7 +174,7 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
         val raw = choice.getJSONObject("action")
         if (blockedPreview != null && raw.optString("type") !in setOf("REFRESH","DONE")) throw ScreenChanged()
         pictureTap = raw.optString("type") == "POINTER_TAP"
-        lastBodyTurn = view.id.takeIf { raw.optString("type") in setOf("TYPE_BODY","TYPE_AT_POINT","DELETE_CHARS","REPLACE_TEXT") }
+        lastBodyTurn = view.id.takeIf { raw.optString("type") in setOf("TYPE_BODY","TYPE_AT_POINT","DELETE_CHARS","REPLACE_TEXT","KEY","MOVE_CURSOR","SELECT_TEXT") }
         if (raw.optString("type")=="ENTER") {
             require(screen.optBoolean("enterKey"))
             return JSONObject().put("type","ENTER").put("display_status",t(R.string.direct_enter))
@@ -222,11 +222,15 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
             "LAUNCH_APP" -> keys == setOf("type","package") && screen.optJSONObject("allowedApps")?.has(a.optString("package")) == true
             "CLICK" -> (keys == setOf("type","nodeId") && text("nodeId",160)) || (keys == setOf("type","x","y") && integer("x",0..32000) && integer("y",0..32000))
             "ENTER" -> directSession && phoneOperator && keys==setOf("type")
-            "TYPE_AT_POINT" -> point && text("text",2000) && keys==setOf("type","text","x","y","previewId")
-            "TYPE_BODY" -> isDirect && phoneOperator && text("text",2000) && (keys==setOf("type","text") || point && keys==setOf("type","text","x","y","previewId"))
+            "TYPE_AT_POINT" -> point && text("text",4000) && keys==setOf("type","text","x","y","previewId")
+            "TYPE_BODY" -> isDirect && phoneOperator && text("text",4000) && (keys==setOf("type","text") || point && keys==setOf("type","text","x","y","previewId"))
             "DELETE_CHARS" -> isDirect && phoneOperator && keys == setOf("type", "count") && integer("count", 1..200)
             "REPLACE_TEXT" -> isDirect && phoneOperator && keys == setOf("type", "find", "replace") && text("find", 200) &&
                 a.opt("replace") is String && a.getString("replace").length <= 2000
+            "KEY" -> isDirect && phoneOperator && keys == setOf("type", "key") && a.optString("key") in CURSOR_KEYS
+            "MOVE_CURSOR" -> isDirect && phoneOperator && text("find", 200) &&
+                (keys == setOf("type", "find") || keys == setOf("type", "find", "before") && a.opt("before") == true)
+            "SELECT_TEXT" -> isDirect && phoneOperator && keys == setOf("type", "find") && text("find", 200)
             "POINTER_TAP" -> point && keys==setOf("type","x","y","previewId")
             "TYPE" -> keys == setOf("type","text","nodeId") && text("text",8000) && text("nodeId",160)
             "SCROLL" -> keys == setOf("type","dir") && a.optString("dir") in listOf("UP","DOWN","LEFT","RIGHT")
@@ -422,9 +426,15 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
                         continue
                     }
                     val signature = o.fingerprint + JSONObject(action.toString()).apply { remove("display_status") }.toString()
-                    repeats = if (signature == previous) repeats + 1 else 0
+                    // On a direct phone editing screen the same screen often stays put between keystrokes,
+                    // scrolls and toolbar taps. Only repeated non-editing actions count there, with a
+                    // higher threshold, so one long draft can continue in a single session.
+                    val editing = type in setOf("TYPE_BODY", "TYPE_AT_POINT", "TYPE", "DELETE_CHARS", "REPLACE_TEXT",
+                        "KEY", "MOVE_CURSOR", "SELECT_TEXT", "POINTER_TAP", "ENTER", "SCROLL", "REFRESH", "WAIT")
+                    val relaxed = directSession && phoneOperator
+                    repeats = if (signature == previous && !(relaxed && editing)) repeats + 1 else 0
                     previous = signature
-                    if (!persistentDirect) check(repeats < 3) { t(R.string.repeating) }
+                    if (!persistentDirect) check(repeats < if (relaxed) 12 else 3) { t(R.string.repeating) }
                     when (type) {
                         "DONE" -> {
                             if (persistentDirect) {

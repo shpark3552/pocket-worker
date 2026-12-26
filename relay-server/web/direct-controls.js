@@ -1,4 +1,4 @@
-const directTextLimit = 2000;
+const directTextLimit = 4000;
 
 export function directControls(send,serverNow,readPreview) {
   const panel=document.getElementById("direct"), controls=document.getElementById("screen-controls");
@@ -214,7 +214,7 @@ export function directControls(send,serverNow,readPreview) {
           if(turn.editText) {
             const box=group(text("Fix text at the cursor","커서 위치의 글 고치기"));
             const note=document.createElement("p");
-            note.textContent=text("Tap the phone screen just after the text to change so the cursor sits there, then delete or replace. Only the text immediately before the cursor is changed.","바꿀 문구의 맨 뒤에 커서를 놓은 뒤(화면에서 그 줄을 탭) 지우거나 바꾸세요. 커서 바로 앞의 글자만 바뀝니다.");
+            note.textContent=text("Type a phrase in “Text to find”, then move the cursor before or after it, or select it for a toolbar format. The key buttons press Enter, Backspace, Delete and the arrow keys at the cursor; “Fix text at the cursor” changes only the text right before the cursor.","‘찾을 문구’에 문장을 넣고 커서 옮기기·문구 선택으로 그 위치를 잡으세요. 키 버튼은 커서 자리에서 Enter·백스페이스·삭제·방향키를 누릅니다. ‘커서 앞 N글자 지우기·찾아 바꾸기’는 커서 바로 앞의 글자만 바꿉니다.");
             box.append(note);
             const countLabel=document.createElement("label"),count=document.createElement("input");
             countLabel.textContent=text("Characters to delete (1–200)","지울 글자 수 (1~200)");
@@ -237,6 +237,16 @@ export function directControls(send,serverNow,readPreview) {
               if(!find.value){find.focus();return;}
               act({type:"REPLACE_TEXT",find:find.value,replace:replace.value});
             },box);
+            const keyRow=document.createElement("div");
+            keyRow.className="key-row";
+            for(const [key,en,ko] of [["ENTER","Line break (Enter)","줄바꿈 (Enter)"],["BACKSPACE","Backspace","백스페이스"],["DELETE","Delete after cursor","커서 뒤 글자 삭제"],["LEFT","Cursor ←","커서 ←"],["RIGHT","Cursor →","커서 →"],["UP","Cursor ↑","커서 ↑"],["DOWN","Cursor ↓","커서 ↓"]])button(text(en,ko),()=>act({type:"KEY",key}),keyRow);
+            box.append(keyRow);
+            const moveRow=document.createElement("div");
+            moveRow.className="key-row";
+            button(text("Move cursor before phrase","문구 앞으로 커서 옮기기"),()=>{if(!find.value){find.focus();return;}act({type:"MOVE_CURSOR",find:find.value,before:true});},moveRow);
+            button(text("Move cursor after phrase","문구 뒤로 커서 옮기기"),()=>{if(!find.value){find.focus();return;}act({type:"MOVE_CURSOR",find:find.value});},moveRow);
+            button(text("Select phrase","문구 선택"),()=>{if(!find.value){find.focus();return;}act({type:"SELECT_TEXT",find:find.value});},moveRow);
+            box.append(moveRow);
           }
           if(turn.enterKey)button(text("Send Enter / Go / Search","Enter · 이동 · 검색 보내기"),()=>act({type:"ENTER"}));
           const nav=group(text("Navigate","화면 이동"));

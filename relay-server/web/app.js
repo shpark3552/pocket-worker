@@ -206,6 +206,23 @@ function tick(){
   for(const [id,{p,yes,no,expiry}] of approvalControls){const remaining=Date.parse(p.expiresAt)-now;yes.disabled=no.disabled=remaining<=0||busy.has(id);expiry.textContent=t("expires")+" · "+duration(remaining);}
 }
 $("refresh").onclick=()=>run(update);
+$("dash-photo-send").onclick=()=>run(async()=>{
+  if(!selected){say(t("error"));return;}
+  const files=[...$("dash-photo").files];
+  if(!files.length){$("dash-photo").focus();return;}
+  let ok=0;
+  for(const file of files){
+    const mime=(file.type||"").toLowerCase();
+    if(!["image/jpeg","image/png","image/webp","image/gif"].includes(mime)){say(t("photoFailed"));continue;}
+    $("dash-photo-status").textContent=t("photoSending")+" · "+file.name;
+    const r=await fetch("/v1/photos?deviceId="+encodeURIComponent(selected)+"&name="+encodeURIComponent(file.name)+"&mime="+encodeURIComponent(mime),
+      {method:"POST",credentials:"same-origin",cache:"no-store",headers:{"Content-Type":mime},body:file});
+    if(!r.ok){const d=await r.json().catch(()=>({}));say(t("photoFailed")+(d.code?" · "+d.code:""));continue;}
+    ok++;
+  }
+  $("dash-photo").value="";
+  $("dash-photo-status").textContent=t("photoSent")+" · "+ok+" / "+files.length;
+});
 document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="hidden")stop();else if(enabled)run(recover);});
 window.addEventListener("online",()=>{if(enabled)run(recover);});window.addEventListener("offline",()=>{stop();renderLink();say(t("offlineMsg"));});
 setInterval(tick,1000);

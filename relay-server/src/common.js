@@ -1,6 +1,27 @@
 import { signingKey } from "./bootstrap-key.js";
 export const DAY = 86_400_000;
 export const JOB_LIFETIME = 15 * 60_000;
+// Direct-control sessions (phone operator) carry long editing work across one job.
+export const DIRECT_SESSION_LIFETIME = 60 * 60_000;
+export const PHOTO_LIMIT = 15 * 1024 * 1024;
+export const PHOTO_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
+
+// The photo name is only a gallery display name; keep it a plain file name.
+export function photoName(raw, mime) {
+  const ext = mime === "image/png" ? ".png" : mime === "image/webp" ? ".webp" : mime === "image/gif" ? ".gif" : ".jpg";
+  let base = String(raw || "").replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, "").replace(/\.+$/, "").trim().slice(0, 96);
+  if (!base) base = "photo";
+  if (base.toLowerCase().endsWith(ext)) base = base.slice(0, -ext.length) || "photo";
+  return base + ext;
+}
+
+export function photoSignature(mime, bytes) {
+  if (mime === "image/jpeg") return bytes.length > 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  if (mime === "image/png") return bytes.length > 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
+  if (mime === "image/gif") return bytes.length > 6 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38;
+  if (mime === "image/webp") return bytes.length > 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50;
+  return false;
+}
 export const TERMINAL = new Set(["DONE", "FAILED", "CANCELLED", "EXPIRED", "OUTCOME_UNKNOWN"]);
 export const SCOPES = ["devices.read", "commands.read", "commands.write", "approvals.write"];
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

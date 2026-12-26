@@ -100,7 +100,9 @@ class WorkerForegroundService : Service() {
                         connectionIssue.value = issue
                     }
                 }, network = networks?.current, transport = { networks?.transport() ?: "UNKNOWN" }) { ws, frames ->
-                    runWorkerCommands(frames, { msg -> AgentEngine(store, msg, ws::send, ::log, progress = ::progress) }) { engine ->
+                    val inbox = PhotoInbox(applicationContext, store, ws::send, ::log)
+                    runWorkerCommands(frames, { msg -> AgentEngine(store, msg, ws::send, ::log, progress = ::progress) },
+                        onPhoto = { photo -> inbox.handle(photo) }) { engine ->
                         currentEngine = engine
                         val lock = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"PocketWorker:job")
                         try {
@@ -144,6 +146,7 @@ class WorkerForegroundService : Service() {
 }
 
 internal suspend fun runWorkerCommands(frames: ReceiveChannel<String>, create: (JSONObject) -> AgentEngine,
+                                       onPhoto: suspend (JSONObject) -> Unit = {},
                                        execute: suspend (AgentEngine) -> Unit) = coroutineScope {
     val routed = ConcurrentHashMap<String, AgentEngine>()
     val ready = Channel<AgentEngine>(1)
@@ -160,6 +163,7 @@ internal suspend fun runWorkerCommands(frames: ReceiveChannel<String>, create: (
             val message = JSONObject(raw)
             val kind = message.optString("type")
             if (kind == "ERROR") { executing.get()?.receive(message); continue }
+            if (kind == "PHOTO") { launch { runCatching { onPhoto(message) } }; continue }
             val id = message.optString("commandId")
             if (id.isEmpty()) continue
             val engine = routed[id]

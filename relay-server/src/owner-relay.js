@@ -4,7 +4,10 @@ import { migrateDelegates, manage, authorization, budget, delegateView, serveDel
 import { readTurn, sessionRoute, submitAction } from "./direct-control.js";
 import { DurableObject } from "cloudflare:workers";
 import { Usage, nextReset } from "./usage.js";
-import { DAY, JOB_LIFETIME, TERMINAL, Fault, bodyText, check, failure, fields, id, json, parse, string } from "./common.js";
+import { DAY, DIRECT_SESSION_LIFETIME, JOB_LIFETIME, PHOTO_LIMIT, PHOTO_TYPES, TERMINAL, Fault, bodyText, check, failure, fields, id, json, parse, photoName, photoSignature, string } from "./common.js";
+
+const PHOTO_KEEP = 24 * 60 * 60_000;
+const DIRECT_STEPS = [50, 200];
 
 const REPORT_STATES = ["RUNNING", "PENDING_APPROVAL", "PENDING_INPUT", "DEVICE_LOCKED", "REAUTH_REQUIRED",
   "DONE", "FAILED", "CANCELLED", "OUTCOME_UNKNOWN"];
@@ -62,6 +65,12 @@ export class OwnerRelay extends DurableObject {
         this.sql.exec("CREATE UNIQUE INDEX active_job ON jobs(device) WHERE active=1");
       });
     }
+    if (!this.sql.exec("SELECT name FROM sqlite_master WHERE name='photos'").toArray().length) {
+      ctx.storage.transactionSync(() => {
+        this.sql.exec("CREATE TABLE photos (id TEXT PRIMARY KEY, device TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, created INTEGER NOT NULL, state TEXT NOT NULL, reason TEXT, data BLOB NOT NULL)");
+        this.sql.exec("CREATE INDEX photos_device ON photos(device, created)");
+      });
+    }
     if (!this.sql.exec("PRAGMA table_info(devices)").toArray().some(column => column.name === "last_active")) {
       this.sql.exec("ALTER TABLE devices ADD COLUMN last_active INTEGER");
     }
@@ -69,6 +78,69 @@ export class OwnerRelay extends DurableObject {
   }
 
   one(query, ...args) { return this.sql.exec(query, ...args).toArray()[0]; }
+
+  // A photo uploaded from the dashboard waits here until the phone fetches it into its gallery.
+  async savePhoto(request, now) {
+    const url = new URL(request.url);
+    const device = id(url.searchParams.get("deviceId") || "");
+    const scoped = request.headers.get("X-Scope-Device");
+    check(!scoped || scoped === device, 403, "DEVICE_SCOPE");
+    check(this.one("SELECT id FROM devices WHERE id=?", device), 404, "NOT_FOUND");
+    const mime = String(url.searchParams.get("mime") || "").toLowerCase();
+    check(PHOTO_TYPES.has(mime), 415, "PHOTO_TYPE");
+    const declared = Number(request.headers.get("Content-Length") || 0);
+    check(declared > 0 && declared <= PHOTO_LIMIT, declared > PHOTO_LIMIT ? 413 : 415, declared > PHOTO_LIMIT ? "PHOTO_TOO_LARGE" : "PHOTO_TYPE");
+    const bytes = new Uint8Array(await request.arrayBuffer());
+    check(bytes.byteLength <= PHOTO_LIMIT, 413, "PHOTO_TOO_LARGE");
+    check(photoSignature(mime, bytes), 415, "PHOTO_TYPE");
+    const name = photoName(url.searchParams.get("name"), mime);
+    this.sql.exec("DELETE FROM photos WHERE created < ?", now - PHOTO_KEEP);
+    const photoId = crypto.randomUUID();
+    this.sql.exec("INSERT INTO photos(id,device,name,mime,size,created,state,data) VALUES(?,?,?,?,?,?,?,?)",
+      photoId, device, name, mime, bytes.byteLength, now, "queued", bytes);
+    const ws = this.socket(device);
+    let state = "queued";
+    if (ws) {
+      try {
+        ws.send(JSON.stringify({ type: "PHOTO", id: photoId, name, mime, size: bytes.byteLength }));
+        state = "sent";
+        this.sql.exec("UPDATE photos SET state='sent' WHERE id=?", photoId);
+      } catch { ws.close(1011, "delivery interrupted"); }
+    }
+    return json({ id: photoId, deviceId: device, name, mime, size: bytes.byteLength, state }, 202);
+  }
+
+  deliverPhotos(device) {
+    const ws = this.socket(device);
+    if (!ws) return;
+    const rows = this.sql.exec("SELECT id,name,mime,size FROM photos WHERE device=? AND state='queued' ORDER BY created LIMIT 8", device).toArray();
+    for (const row of rows) {
+      try {
+        ws.send(JSON.stringify({ type: "PHOTO", id: row.id, name: row.name, mime: row.mime, size: row.size }));
+        this.sql.exec("UPDATE photos SET state='sent' WHERE id=?", row.id);
+      } catch { ws.close(1011, "delivery interrupted"); return; }
+    }
+  }
+
+  photoContent(photoId, device) {
+    const row = this.one("SELECT id,device,mime,size,data FROM photos WHERE id=?", photoId);
+    check(row && device && row.device === device, 404, "NOT_FOUND");
+    const data = row.data instanceof ArrayBuffer ? row.data : new Uint8Array(row.data);
+    return new Response(data, { headers: { "Content-Type": row.mime, "Content-Length": String(row.size), "Cache-Control": "no-store" } });
+  }
+
+  photoList(request, now) {
+    const url = new URL(request.url);
+    const scoped = request.headers.get("X-Scope-Device");
+    const requested = url.searchParams.get("deviceId");
+    check(!requested || !scoped || requested === scoped, 403, "DEVICE_SCOPE");
+    const device = requested || scoped || null;
+    const rows = device
+      ? this.sql.exec("SELECT id,device,name,mime,size,created,state,reason FROM photos WHERE device=? AND created>=? ORDER BY created DESC LIMIT 20", device, now - PHOTO_KEEP).toArray()
+      : this.sql.exec("SELECT id,device,name,mime,size,created,state,reason FROM photos WHERE created>=? ORDER BY created DESC LIMIT 20", now - PHOTO_KEEP).toArray();
+    return json({ photos: rows.map(r => ({ id: r.id, deviceId: r.device, name: r.name, mime: r.mime, size: r.size, state: r.state,
+      ...(r.reason ? { reason: r.reason } : {}), createdAt: iso(r.created) })) });
+  }
 
   async ensureAlarm(time) {
     if (!time) return;
@@ -194,14 +266,15 @@ export class OwnerRelay extends DurableObject {
     await this.save(job);
   }
 
-  async attach(device, generation, exp, direct, phoneControl, operator, resumeDirect, persistent, editorTools, extendedSteps, version) {
+  async attach(device, generation, exp, direct, phoneControl, operator, resumeDirect, persistent, editorTools, steps, version) {
+    const extendedSteps = direct && DIRECT_STEPS.includes(steps);
     check(this.one("SELECT id FROM devices WHERE id=? AND generation=?", device, generation), 403, "DEVICE_REVOKED");
     const previous = this.ctx.getWebSockets(device);
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server, [device]);
     // Diagnostic only. The version belongs to this connection, never to a pairing or a permission.
     const workerVersion=/^\d{1,4}\.\d{1,4}\.\d{1,4}(?:-(?:beta|alpha|rc)\.\d{1,4})?$/.test(version||"")?version:null;
-    server.serializeAttachment({device,generation,exp,direct,workerVersion,extendedSteps:direct && extendedSteps,phoneControl:direct && phoneControl,operator:direct && phoneControl && operator,
+    server.serializeAttachment({device,generation,exp,direct,workerVersion,extendedSteps,directSteps:extendedSteps ? steps : 0,phoneControl:direct && phoneControl,operator:direct && phoneControl && operator,
       resumeDirect:direct && resumeDirect,persistentDirect:direct && phoneControl && operator && resumeDirect && persistent,editorTools,lastActive:Date.now()});
     for (const old of previous) old.close(4001, "session replaced");
     const now=Date.now();
@@ -225,6 +298,7 @@ export class OwnerRelay extends DurableObject {
       }
       if (!TERMINAL.has(job.state)) this.deliver(job,true);
     }
+    this.deliverPhotos(device);
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -320,13 +394,15 @@ export class OwnerRelay extends DurableObject {
     const active = this.expire(this.one("SELECT * FROM jobs WHERE active=1 AND device=?", deviceId), now);
     check(!active || TERMINAL.has(active.state), 409, "DEVICE_BUSY");
     const persistentDirect=delegate?.reusable===1 && delegate.phone_operator===1 && delegate.expires===null && worker.deserializeAttachment()?.persistentDirect;
-    const job = { id: crypto.randomUUID(), requestId, deviceId, goal, language, started:now, delegateId:delegate?.id ?? null, directApp:delegate?.direct_app ?? null, deadline:persistentDirect ? null : Math.min(now + JOB_LIFETIME,delegate?.expires ?? Infinity),
+    // Direct-control sessions edit a long draft in one job, so they last an hour instead of 15 minutes.
+    const lifetime = directSession ? DIRECT_SESSION_LIFETIME : JOB_LIFETIME;
+    const job = { id: crypto.randomUUID(), requestId, deviceId, goal, language, started:now, delegateId:delegate?.id ?? null, directApp:delegate?.direct_app ?? null, deadline:persistentDirect ? null : Math.min(now + lifetime,delegate?.expires ?? Infinity),
       step: 0, seq: 0, history: [], decisions: [], pending: null, control: null };
     if (delegate?.direct_app && delegate.reviewer==="delegate") job.reviewer="delegate";
     if (delegate?.phone_scope===1 || personalDirect) job.controlScope="phone";
     if (delegate?.phone_operator===1 || personalDirect) job.operator=true;
     if (directSession || job.operator) job.directSession=true;
-    if (isDirect(job) && !persistentDirect && worker.deserializeAttachment()?.extendedSteps) job.stepLimit=50;
+    if (isDirect(job) && !persistentDirect && worker.deserializeAttachment()?.extendedSteps) job.stepLimit=worker.deserializeAttachment().directSteps || 50;
     if (job.directSession && worker.deserializeAttachment()?.resumeDirect) job.canResume=true;
     if (personalDirect) job.personalDirect=true;
     if (fromController && delegate) job.controllerDispatch=true;
@@ -402,18 +478,26 @@ export class OwnerRelay extends DurableObject {
       }).then(result => result.previewWait ?? result);
     }
     let data;
-    try {
-      if (request.method === "POST") {
-        const raw = await bodyText(request);
-        data = raw ? parse(raw) : {};
-      }
-    } catch (e) { return failure(e); }
-    const route = new URL(request.url).pathname;
+    const uploadPath = new URL(request.url).pathname;
+    const photoUpload = uploadPath === "/v1/photos" && request.method === "POST";
+    if (!photoUpload) {
+      try {
+        if (request.method === "POST") {
+          const raw = await bodyText(request);
+          data = raw ? parse(raw) : {};
+        }
+      } catch (e) { return failure(e); }
+    }
+    const route = uploadPath;
     if (route === "/internal/usage" || route === "/v1/usage") return json(this.meter.snapshot());
     return this.ctx.blockConcurrencyWhile(() => this.meter.event(route.startsWith("/internal/") ? null : "daily_requests", async () => {
       try {
         const path = new URL(request.url).pathname;
         const now = Date.now();
+        if (photoUpload) return await this.savePhoto(request, now);
+        if (path === "/v1/photos" && request.method === "GET") return this.photoList(request, now);
+        const photoContent = /^\/v1\/photos\/([0-9a-f-]{36})\/content$/.exec(path);
+        if (photoContent && request.method === "GET") return this.photoContent(photoContent[1], request.headers.get("X-Device"));
         const manager=request.headers.get("X-Manage-Owner");
         const scoped=request.headers.get("X-Scope-Device");
         const session=sessionRoute(path,request.method);
@@ -429,7 +513,7 @@ export class OwnerRelay extends DurableObject {
           return json({ ok: true });
         }
         if (path === "/v1/controller/mirror" || path === "/v1/worker/mirror") return await attachMirror(this,request,path === "/v1/worker/mirror" ? "worker" : "viewer");
-        if (path === "/v1/worker/socket") return await this.attach(request.headers.get("X-Device"), request.headers.get("X-Generation"), Number(request.headers.get("X-Expires")),request.headers.get("X-Pocket-Direct")==="1",request.headers.get("X-Pocket-Phone-Control")==="1",request.headers.get("X-Pocket-Operator")==="1",request.headers.get("X-Pocket-Resume")==="1",request.headers.get("X-Pocket-Persistent")==="1",request.headers.get("X-Pocket-Editor")==="1", request.headers.get("X-Pocket-Direct-Steps")==="50",request.headers.get("X-Pocket-Version"));
+        if (path === "/v1/worker/socket") return await this.attach(request.headers.get("X-Device"), request.headers.get("X-Generation"), Number(request.headers.get("X-Expires")),request.headers.get("X-Pocket-Direct")==="1",request.headers.get("X-Pocket-Phone-Control")==="1",request.headers.get("X-Pocket-Operator")==="1",request.headers.get("X-Pocket-Resume")==="1",request.headers.get("X-Pocket-Persistent")==="1",request.headers.get("X-Pocket-Editor")==="1", Number(request.headers.get("X-Pocket-Direct-Steps")),request.headers.get("X-Pocket-Version"));
         if (path === "/status") {
           const worker = request.headers.get("X-Device");
           const device = worker || scoped;
@@ -522,6 +606,16 @@ export class OwnerRelay extends DurableObject {
         }
         check(frame.length <= 24_576 && new TextEncoder().encode(frame).length <= 24_576, 413, "FRAME_SIZE");
         ws.serializeAttachment({...peer,lastActive:now});
+        if (e?.type === "PING") { ws.send(JSON.stringify({ type: "PONG" })); return; }
+        if (e?.type === "PHOTO_STATE") {
+          fields(e, ["type", "photoId", "state", "reason"]);
+          const photoId = id(e.photoId);
+          const photo = this.one("SELECT id,device FROM photos WHERE id=?", photoId);
+          check(photo?.device === peer.device, 404, "NOT_FOUND");
+          check(e.state === "saved" || e.state === "failed", 400, "INVALID_STATE");
+          this.sql.exec("UPDATE photos SET state=?, reason=? WHERE id=?", e.state, e.reason === undefined ? null : string(e.reason, 200), photoId);
+          return;
+        }
         if (e.type === "MODEL_CALL") {
           fields(e, ["type", "commandId", "callId"]);
           const job = this.expire(this.one("SELECT * FROM jobs WHERE id=?", id(e.commandId)), now);
@@ -543,7 +637,7 @@ export class OwnerRelay extends DurableObject {
         check(e.type === "REPORT", 400, "UNKNOWN_FRAME");
         const job = this.expire(this.one("SELECT * FROM jobs WHERE id=?", id(e.commandId)), now);
         check(job?.deviceId === peer.device, 404, "NOT_FOUND");
-        const stepLimit=isDirect(job) && job.stepLimit===50 ? 50 : 20;
+        const stepLimit=isDirect(job) && DIRECT_STEPS.includes(job.stepLimit) ? job.stepLimit : 20;
         check(Number.isSafeInteger(e.seq) && e.seq >= 1 && (job.deadline===null || e.seq <= 3*stepLimit+4), 400, "INVALID_SEQUENCE");
         if (e.seq === job.seq + 1 && !TERMINAL.has(job.state)) {
           check(REPORT_STATES.includes(e.state) && Number.isSafeInteger(e.step) && e.step >= job.step && e.step <= (job.deadline===null ? job.step+1 : stepLimit), 400, "INVALID_PROGRESS");

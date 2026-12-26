@@ -104,8 +104,9 @@ export default {
       const [, version, group, item, action, interaction, ...rest] = path.split("/");
       check((version === "v1" && !rest.length) || path === "/status", 404, "NOT_FOUND");
       let claims;
-      if (path === "/v1/worker/socket" || path === "/v1/worker/mirror" || (path === "/status" && headers.get("X-Pocket-Role") === "worker")) {
-        check(request.method === "GET" && (path === "/status" || request.headers.get("Upgrade")?.toLowerCase() === "websocket"), 426, "UPGRADE_REQUIRED");
+      if (path === "/v1/worker/socket" || path === "/v1/worker/mirror" || (path === "/status" && headers.get("X-Pocket-Role") === "worker") ||
+          (request.method === "GET" && /^\/v1\/photos\/[0-9a-f-]{36}\/content$/.test(path))) {
+        check(request.method === "GET" && (path === "/status" || path.endsWith("/content") || request.headers.get("Upgrade")?.toLowerCase() === "websocket"), 426, "UPGRADE_REQUIRED");
         claims = await open(env, "worker", bearer(request));
         headers.set("X-Device", claims.deviceId);
         headers.set("X-Generation", claims.generation);
@@ -155,6 +156,10 @@ export default {
             if ((action === "cancel" && !interaction) || (action === "questions" && UUID.test(interaction))) scope = "commands.write";
             if (action === "approvals" && UUID.test(interaction)) scope = "approvals.write";
           }
+        }
+        if (group === "photos" && !action && !interaction && !rest.length) {
+          if (!item && request.method === "POST") scope = "commands.write";
+          if (!item && request.method === "GET") scope = "commands.read";
         }
         check(scope, 404, "NOT_FOUND");
         check(claims.scopes.includes(scope), 403, "SCOPE");

@@ -1,5 +1,6 @@
 package dev.pocketworker.agent.core.agent
 
+import dev.pocketworker.agent.core.accessibility.CURSOR_KEYS
 import dev.pocketworker.agent.core.accessibility.NamedApps
 import dev.pocketworker.agent.R
 import dev.pocketworker.agent.core.accessibility.Observation
@@ -104,6 +105,22 @@ internal class DirectTurn(private val view: Observation, private val app: String
                 require(cursorEditOffered)
                 out.put("type", type).put("find", raw.getString("find")).put("replace", raw.getString("replace"))
                 R.string.direct_replace
+            }
+            "KEY" -> {
+                require(cursorEditOffered && raw.optString("key") in CURSOR_KEYS)
+                out.put("type", type).put("key", raw.getString("key"))
+                R.string.direct_key
+            }
+            "MOVE_CURSOR" -> {
+                require(cursorEditOffered && raw.optString("find").isNotEmpty())
+                out.put("type", type).put("find", raw.getString("find"))
+                if (raw.optBoolean("before")) out.put("before", true)
+                R.string.direct_move
+            }
+            "SELECT_TEXT" -> {
+                require(cursorEditOffered && raw.optString("find").isNotEmpty())
+                out.put("type", type).put("find", raw.getString("find"))
+                R.string.direct_select
             }
             "CLICK", "TYPE" -> {
                 val id = raw.getString("nodeId")

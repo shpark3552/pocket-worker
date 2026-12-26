@@ -11,6 +11,11 @@
 <p id="notice" role="status"></p>
 <section id="direct" aria-label="Direct Android controls" hidden><h2><span data-label="screen">Phone screen</span> · <span id="shared-app"></span></h2>
 <p id="screen-state" aria-live="polite"></p><div id="screen-controls"></div></section>
+<section id="photo-panel" aria-label="Photos for the spare phone" hidden><h2 data-label="photoTitle">Send photos to the tablet gallery</h2>
+<p data-label="photoHint">Photos are saved on the spare phone in Pictures/PocketWorker, so the newest appear first in the app photo picker.</p>
+<input id="photo-file" type="file" accept="image/jpeg,image/png,image/webp,image/gif" multiple>
+<div class="buttons"><button id="photo-send" type="button" data-label="photoSend">Send to spare phone</button></div>
+<p id="photo-status" role="status" aria-live="polite"></p><ul id="photo-list"></ul></section>
 <div class="buttons"><button id="start" type="button" data-label="start" hidden>Start direct control</button><button id="refresh" data-label="refresh" disabled>Refresh screen status</button><button id="cancel" data-label="stop" disabled>Stop direct control</button></div>
 <section aria-live="polite" aria-label="Session status"><dl>
 <dt>EXECUTION_MODE</dt><dd id="execution-mode">DIRECT_CONTROL</dd><dt>DEVICE_STATUS</dt><dd id="device-state">OFFLINE</dd>
