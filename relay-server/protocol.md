@@ -131,3 +131,11 @@ When a turn offers `pointText: true`, `TYPE_AT_POINT` accepts a current `preview
 ### Cursor text editing (fork beta 37)
 
 A paired whole-phone operator turn that also offers `bodyInput: true` may carry `editText: true`. The controller can then send `{"type":"DELETE_CHARS","count":N}` (1–200) to delete N characters immediately before the caret of the post body editor, or `{"type":"REPLACE_TEXT","find":"old","replace":"new"}` (find 1–200 characters, replace up to 2000 and may be empty) to replace the phrase that sits immediately before the caret. The phone rechecks the writing screen and the keyboard connection for the body editor, then verifies the edit through `getSurroundingText` before reporting the result. No gesture is sent, so an input-method window over the body does not block the edit. Nothing is changed when the phrase is not right before the caret (`edit_not_found`) or the editor does not confirm the result (`body_unverified`). The relay stores neither the find nor the replace text and treats an interrupted edit like other body input (`check_last_action`).
+
+### Fork beta 42: one-tap updater and edit_not_found
+
+`GET /app-release` returns the fork's latest GitHub Release for the Android updater: `{versionName, versionCode, tag, apkUrl, size, sha256, publishedAt, notes}`. The relay reads the release list from GitHub and the `release.json` asset published with each build, caches the result for five minutes, and falls back to the tag when the manifest is missing. The phone downloads only `apkUrl` under `https://github.com/shpark3552/pocket-worker/releases/download/`, checks size and SHA-256, and hands the file to Android's package installer through its FileProvider. Android still shows its own update confirmation.
+
+`POST /v1/update-notify` with `{"deviceId":"…"}` (controller scope `commands.write`) sends `{"type":"UPDATE_NOTIFY"}` over that device's worker socket. The phone then reads `/app-release` again, downloads the APK in the background and posts an install notification.
+
+In a direct session, a `SELECT_TEXT`, `MOVE_CURSOR` or `REPLACE_TEXT` action whose phrase is not in the paragraph at the cursor (`edit_not_found`) no longer ends the session. Nothing was changed: the phone stays in `RUNNING`, reports the next turn with a hint in `display_status`, and the operator can tap the right paragraph and retry.

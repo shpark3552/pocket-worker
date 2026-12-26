@@ -48,11 +48,17 @@ jobs:
       - name: Prepare release files
         run: |
           VERSION=$(grep -oP 'versionName = "\K[^"]+' android-agent/app/build.gradle.kts)
+          VERSION_CODE=$(grep -oP 'versionCode = \K[0-9]+' android-agent/app/build.gradle.kts)
           APK=android-agent/app/build/outputs/apk/debug/app-debug.apk
           test -f "$APK"
           mkdir -p dist
           cp "$APK" "dist/pocket-worker-$VERSION.apk"
           (cd dist && sha256sum "pocket-worker-$VERSION.apk" > SHA256SUMS.txt)
+          SHA=$(cut -d' ' -f1 dist/SHA256SUMS.txt)
+          SIZE=$(stat -c%s "dist/pocket-worker-$VERSION.apk")
+          # Manifest for the tablet's one-tap updater (relay GET /app-release reads this asset).
+          printf '{"versionName":"%s","versionCode":%s,"apk":"pocket-worker-%s.apk","sha256":"%s","size":%s}\n' \
+            "$VERSION" "$VERSION_CODE" "$VERSION" "$SHA" "$SIZE" > dist/release.json
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -61,16 +67,17 @@ jobs:
           path: |
             dist/pocket-worker-${{ env.VERSION }}.apk
             dist/SHA256SUMS.txt
+            dist/release.json
           if-no-files-found: error
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="v${{ env.VERSION }}"
-          NOTES="Fork build of shpark3552/pocket-worker, signed with the same fork signing key as v0.1.0-beta.40. Install it over beta.40 without uninstalling or pairing again. Beta 41: an accessibility gesture whose result callback never arrives now fails after 4 seconds and the phone reads the current screen again instead of staying on 확인 중 (screenshots also time out after 5 seconds); stopping direct control finishes within 12 seconds even when the phone cannot answer, so the device is no longer left busy; popup menus and floating editor toolbars drawn in another window of the same app (for example the photo 대표 button or the text style menu) are listed as controls and included in the preview picture. Never triggers 등록/발행."
+          NOTES="Fork build of shpark3552/pocket-worker, signed with the same fork signing key as v0.1.0-beta.41. Install it over beta.41 without uninstalling or pairing again. Beta 42: one-tap updater — the app checks the relay GET /app-release for the latest fork release, shows a 새 버전 업데이트 banner, downloads the APK from GitHub Releases with progress, verifies size and SHA-256, and opens Android's update screen through a FileProvider (one-tap update; only Android's own confirmation is left). A relay UPDATE_NOTIFY push (POST /v1/update-notify) downloads in the background and posts an install notification. SELECT_TEXT / MOVE_CURSOR (and REPLACE_TEXT) that cannot find their phrase (edit_not_found) no longer cancels the direct session: the phone shows a hint and offers the same screen again. Never triggers 등록/발행."
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Pocket Worker ${{ env.VERSION }} (fork)" --prerelease --notes "$NOTES"
           else
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes "$NOTES"
           fi
-          gh release upload "$TAG" "dist/pocket-worker-${{ env.VERSION }}.apk" "dist/SHA256SUMS.txt" --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$TAG" "dist/pocket-worker-${{ env.VERSION }}.apk" "dist/SHA256SUMS.txt" "dist/release.json" --repo "$GITHUB_REPOSITORY" --clobber

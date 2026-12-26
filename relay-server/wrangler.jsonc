@@ -1,7 +1,7 @@
 {
   "name": "pocket-worker-relay",
   "main": "src/worker.js",
-  "assets": { "binding": "ASSETS", "directory": "./web", "html_handling": "auto-trailing-slash", "not_found_handling": "none", "run_worker_first": ["/", "/control", "/setup", "/health", "/jobs", "/jobs/*", "/delegates", "/delegates/*", "/web/*", "/v1/*", "/status", "/oauth/*", "/device/*", "/controller/*", "/admin/*", "/setup/*", "/openapi.yaml"] },
+  "assets": { "binding": "ASSETS", "directory": "./web", "html_handling": "auto-trailing-slash", "not_found_handling": "none", "run_worker_first": ["/", "/control", "/setup", "/health", "/app-release", "/jobs", "/jobs/*", "/delegates", "/delegates/*", "/web/*", "/v1/*", "/status", "/oauth/*", "/device/*", "/controller/*", "/admin/*", "/setup/*", "/openapi.yaml"] },
   "compatibility_date": "2026-05-04",
   "rules": [{ "type": "Text", "globs": ["**/*.yaml"], "fallthrough": true }],
   "durable_objects": {

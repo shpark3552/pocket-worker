@@ -581,6 +581,20 @@ export class OwnerRelay extends DurableObject {
           }
           return new Response(null,{status:101,webSocket:client});
         }
+        // Owner/dashboard push: wake the tablet's one-tap updater over its device socket.
+        if (path === "/v1/update-notify" && request.method === "POST") {
+          fields(data, ["deviceId"]);
+          const device = id(data.deviceId);
+          check(!scoped || scoped === device, 403, "DEVICE_SCOPE");
+          check(this.one("SELECT id FROM devices WHERE id=?", device), 404, "NOT_FOUND");
+          const ws = this.socket(device);
+          let delivered = false;
+          if (ws) {
+            try { ws.send(JSON.stringify({ type: "UPDATE_NOTIFY" })); delivered = true; }
+            catch { ws.close(1011, "delivery interrupted"); }
+          }
+          return json({ ok: true, deviceId: device, delivered }, 202);
+        }
         if (path === "/v1/devices") return json({ devices: (scoped ? this.sql.exec("SELECT id,name FROM devices WHERE id=?",scoped) : this.sql.exec("SELECT id,name FROM devices ORDER BY id")).toArray()
           .map(d => ({ deviceId: d.id, displayName: d.name, online: !!this.socket(d.id) })) });
         if (path.startsWith("/v1/devices/")) {

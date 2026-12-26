@@ -5,6 +5,7 @@ import dev.pocketworker.agent.tr
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.os.Bundle
 import android.view.accessibility.AccessibilityManager
 import androidx.activity.ComponentActivity
@@ -32,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import dev.pocketworker.agent.BuildConfig
 import dev.pocketworker.agent.core.SecureStore
 import dev.pocketworker.agent.core.accessibility.AgentAccessibilityService
+import dev.pocketworker.agent.core.update.AppUpdater
 import dev.pocketworker.agent.core.network.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -141,10 +143,23 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+        handleUpdateIntent(intent)
+    }
+    private fun handleUpdateIntent(intent: Intent?) {
+        if (intent?.getStringExtra(AppUpdater.EXTRA) == "install") {
+            intent.removeExtra(AppUpdater.EXTRA)
+            AppUpdater.fromNotification(this)
+        }
+    }
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleUpdateIntent(intent)
     }
     override fun onPause() { foreground=false; super.onPause() }
     override fun onResume() {
         super.onResume()
+        AppUpdater.onActivityResumed(this)
         languageChoice = AppLanguage.choice()
         batteryExempt=getSystemService(android.os.PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
         val name = ComponentName(this,AgentAccessibilityService::class.java)

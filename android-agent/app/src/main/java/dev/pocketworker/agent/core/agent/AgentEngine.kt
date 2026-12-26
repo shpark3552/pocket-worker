@@ -296,6 +296,16 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
             directRetryHint = t(R.string.direct_gesture_timeout)
             return true
         }
+        if (directSession && e.resource == R.string.edit_not_found) {
+            // SELECT_TEXT / MOVE_CURSOR (and REPLACE_TEXT) could not find the phrase in the paragraph
+            // at the cursor. Nothing was changed, so keep the direct session alive and offer the
+            // same screen again with a hint: the operator can tap the right paragraph and retry.
+            takingAction = false
+            lastBodyTurn = null
+            ledger("observing")
+            directRetryHint = t(R.string.direct_edit_not_found)
+            return true
+        }
         val stalePicture = pictureTap && e.resource in setOf(R.string.pointer_frame_expired,
             R.string.pointer_frame_unavailable, R.string.pointer_changed)
         if (directSession && (e is PointerBlocked || stalePicture)) {

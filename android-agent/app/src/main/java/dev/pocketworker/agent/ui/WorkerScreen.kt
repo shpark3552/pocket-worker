@@ -27,6 +27,8 @@ import com.google.zxing.qrcode.QRCodeWriter
 import dev.pocketworker.agent.R
 import dev.pocketworker.agent.tr
 import dev.pocketworker.agent.core.network.*
+import dev.pocketworker.agent.core.update.AppUpdater
+import dev.pocketworker.agent.core.update.UpdateState
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 import android.os.SystemClock
@@ -145,6 +147,9 @@ private enum class WorkerPanel { ACCESS, POWER, PAIR, USAGE }
         if(visible && connected && step==null && panel==null && !standby) { delay(60_000); standby=true }
         if(step!=null || !connected && issue != null) standby=false
     }
+    LaunchedEffect(visible, api.base) {
+        if (visible && api.base.isNotEmpty()) AppUpdater.checkInBackground(activity, api)
+    }
     if(standby) { Standby(activity,connected,visible){standby=false}; return }
 
     val headline = when {
@@ -179,6 +184,7 @@ private enum class WorkerPanel { ACCESS, POWER, PAIR, USAGE }
             }
         }
     }
+    UpdateBanner(activity)
     if(!paired) {
         Text(tr(R.string.pair_auto_help), style=MaterialTheme.typography.bodySmall)
         InviteScanner(api,!running && !busy,onRegistration)
@@ -280,6 +286,33 @@ private enum class WorkerPanel { ACCESS, POWER, PAIR, USAGE }
             WorkerPanel.USAGE -> RelayDashboard(api,"worker",visible)
         }
         if(info.isNotBlank()) Text(info,color=MaterialTheme.colorScheme.primary)
+    }
+}
+
+@Composable private fun UpdateBanner(activity: MainActivity) {
+    val state by AppUpdater.state.collectAsState()
+    when (val current = state) {
+        is UpdateState.Available -> Panel {
+            Text(tr(R.string.update_available, current.release.shortName), style=MaterialTheme.typography.titleMedium, fontWeight=FontWeight.Bold)
+            Text(tr(R.string.update_available_hint), style=MaterialTheme.typography.bodySmall, color=MaterialTheme.colorScheme.onSurfaceVariant)
+            Button(onClick={AppUpdater.start(activity)}) {
+                Text(tr(if (AppUpdater.allowed(activity)) R.string.update_now else R.string.update_allow_install))
+            }
+        }
+        is UpdateState.Downloading -> Panel {
+            Text(tr(R.string.update_downloading, current.release.shortName, current.percent), style=MaterialTheme.typography.titleMedium)
+            LinearProgressIndicator(progress={ if(current.total > 0) (current.downloaded.toFloat()/current.total).coerceIn(0f,1f) else 0f }, modifier=Modifier.fillMaxWidth())
+        }
+        is UpdateState.Ready -> Panel {
+            Text(tr(R.string.update_ready, current.release.shortName), style=MaterialTheme.typography.titleMedium, fontWeight=FontWeight.Bold)
+            Text(tr(R.string.update_ready_hint), style=MaterialTheme.typography.bodySmall, color=MaterialTheme.colorScheme.onSurfaceVariant)
+            Button(onClick={AppUpdater.start(activity)}) { Text(tr(R.string.update_install_now)) }
+        }
+        is UpdateState.Failed -> Panel {
+            Text(current.message, color=MaterialTheme.colorScheme.error)
+            Button(onClick={AppUpdater.start(activity)}) { Text(tr(R.string.update_retry)) }
+        }
+        UpdateState.Idle -> {}
     }
 }
 

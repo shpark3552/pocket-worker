@@ -13,6 +13,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import dev.pocketworker.agent.core.SecureStore
 import dev.pocketworker.agent.core.agent.AgentEngine
+import dev.pocketworker.agent.core.update.AppUpdater
 import dev.pocketworker.agent.ui.MainActivity
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -107,7 +108,8 @@ class WorkerForegroundService : Service() {
                 }, network = networks?.current, transport = { networks?.transport() ?: "UNKNOWN" }) { ws, frames ->
                     val inbox = PhotoInbox(applicationContext, store, ws::send, ::log)
                     runWorkerCommands(frames, { msg -> AgentEngine(store, msg, ws::send, ::log, progress = ::progress) },
-                        onPhoto = { photo -> inbox.handle(photo) }) { engine ->
+                        onPhoto = { photo -> inbox.handle(photo) },
+                        onUpdate = { message -> AppUpdater.acceptPush(applicationContext, RelayApi(store), message) }) { engine ->
                         currentEngine = engine
                         val lock = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"PocketWorker:job")
                         try {
@@ -154,6 +156,7 @@ class WorkerForegroundService : Service() {
 
 internal suspend fun runWorkerCommands(frames: ReceiveChannel<String>, create: (JSONObject) -> AgentEngine,
                                        onPhoto: suspend (JSONObject) -> Unit = {},
+                                       onUpdate: (JSONObject) -> Unit = {},
                                        execute: suspend (AgentEngine) -> Unit) = coroutineScope {
     val routed = ConcurrentHashMap<String, AgentEngine>()
     val ready = Channel<AgentEngine>(1)
@@ -171,6 +174,8 @@ internal suspend fun runWorkerCommands(frames: ReceiveChannel<String>, create: (
             val kind = message.optString("type")
             if (kind == "ERROR") { executing.get()?.receive(message); continue }
             if (kind == "PHOTO") { launch { runCatching { onPhoto(message) } }; continue }
+            // A one-tap update alert from the relay/dashboard has no command to run on the phone.
+            if (kind == "UPDATE_NOTIFY") { launch { runCatching { onUpdate(message) } }; continue }
             val id = message.optString("commandId")
             if (id.isEmpty()) continue
             val engine = routed[id]

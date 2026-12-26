@@ -9,6 +9,7 @@ async function setupState(env) {
   if (state.ready) initialized.add(env);
   return state;
 }
+
 import { bearer, bodyText, check, digest, failure, fields, id, open, parse, UUID } from "./common.js";
 import { prefix as delegatePrefix } from "./delegates.js";
 import { sessionRoute } from "./direct-control.js";
@@ -21,6 +22,73 @@ async function ownerRequest(env,owner,request,headers,withBody) {
   const body=withBody ? await bodyText(request) : undefined;
   headers.delete("Content-Length");headers.delete("Transfer-Encoding");
   return env.OWNERS.getByName(owner).fetch(new Request(request.url,{method:request.method,headers,body}));
+}
+
+// One-tap updater: the fork's latest GitHub Release manifest (release.json asset) for the tablet app.
+const RELEASE_REPO = "shpark3552/pocket-worker";
+const RELEASE_APK_PREFIX = `https://github.com/${RELEASE_REPO}/releases/download/`;
+const RELEASE_TTL_MS = 300_000;
+let releaseCache = { at: 0, body: null };
+
+async function fetchRelease() {
+  const headers = { "Accept": "application/vnd.github+json", "User-Agent": "pocket-worker-relay", "X-GitHub-Api-Version": "2022-11-28" };
+  const list = await fetch(`https://api.github.com/repos/${RELEASE_REPO}/releases?per_page=10`, { headers });
+  if (!list.ok) throw new Error("github releases " + list.status);
+  const releases = await list.json();
+  for (const rel of Array.isArray(releases) ? releases : []) {
+    if (!rel || rel.draft) continue;
+    const tag = String(rel.tag_name || "");
+    if (!/^v\d+\.\d+\.\d+(?:-(?:beta|alpha|rc)\.\d+)?$/.test(tag)) continue;
+    const assets = Array.isArray(rel.assets) ? rel.assets : [];
+    const apk = assets.find(a => /\.apk$/.test(String(a.name)) && String(a.browser_download_url || "").startsWith(RELEASE_APK_PREFIX));
+    if (!apk) continue;
+    let manifest = null;
+    const manifestAsset = assets.find(a => a.name === "release.json");
+    if (manifestAsset) {
+      try {
+        const res = await fetch(manifestAsset.browser_download_url, { headers: { "User-Agent": "pocket-worker-relay" }, redirect: "follow" });
+        if (res.ok) manifest = await res.json();
+      } catch { manifest = null; }
+    }
+    const beta = /-(?:beta|alpha|rc)\.(\d+)$/.exec(tag);
+    const versionName = typeof manifest?.versionName === "string" && manifest.versionName ? manifest.versionName : tag.slice(1);
+    const versionCode = Number.isSafeInteger(manifest?.versionCode) ? manifest.versionCode : beta ? Number(beta[1]) : 0;
+    let sha256 = typeof manifest?.sha256 === "string" ? manifest.sha256.toLowerCase() : "";
+    if (!/^[0-9a-f]{64}$/.test(sha256)) sha256 = "";
+    const size = Number.isFinite(manifest?.size) ? manifest.size : Number.isFinite(apk.size) ? apk.size : 0;
+    return { versionName, versionCode, tag, apkUrl: apk.browser_download_url, size, sha256,
+      publishedAt: rel.published_at || null, notes: String(rel.body || "").slice(0, 800) };
+  }
+  return null;
+}
+
+function releaseResponse(body) {
+  return new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=60" } });
+}
+
+async function appRelease(request, ctx) {
+  const now = Date.now();
+  if (releaseCache.body && now - releaseCache.at < RELEASE_TTL_MS) return releaseResponse(releaseCache.body);
+  const key = new Request(new URL("/app-release", request.url).toString(), { method: "GET" });
+  let cache = null;
+  try { cache = caches.default; } catch { cache = null; }
+  if (cache) {
+    try {
+      const hit = await cache.match(key);
+      if (hit) { const body = await hit.json(); releaseCache = { at: now, body }; return releaseResponse(body); }
+    } catch { /* cache unavailable */ }
+  }
+  let body = null;
+  try { body = await fetchRelease(); } catch { body = null; }
+  if (!body) {
+    if (releaseCache.body) return releaseResponse(releaseCache.body);
+    return Response.json({ code: "RELEASE_UNAVAILABLE", message: "RELEASE_UNAVAILABLE" }, { status: 503, headers: { "Cache-Control": "no-store" } });
+  }
+  releaseCache = { at: now, body };
+  if (cache) {
+    try { ctx.waitUntil(cache.put(key, new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=300" } }))); } catch { /* cache unavailable */ }
+  }
+  return releaseResponse(body);
 }
 
 export default {
@@ -45,6 +113,7 @@ export default {
       if(path==="/health" && request.method==="GET") return Response.json({app:"pocket-worker",version:1,setup:ready.ready?"ready":ready.canSetup?"required":"deployment_incomplete"},{headers:{"Cache-Control":"no-store"}});
       if(path==="/" && request.method==="GET") return ready.ready ? env.ASSETS.fetch(request) : new Response(null,{status:303,headers:{Location:"/setup","Cache-Control":"no-store"}});
       check(ready.ready,503,"SETUP_REQUIRED");
+      if (path === "/app-release" && request.method === "GET") return await appRelease(request, ctx);
       if(path==="/control" && request.method==="GET") return env.ASSETS.fetch(new Request(new URL("/delegate",request.url),request));
       if (explicit.startsWith("Bearer " + delegatePrefix)) {
         const claims = await open(env,"delegate",explicit.slice(7 + delegatePrefix.length));
@@ -145,6 +214,8 @@ export default {
           scope = "devices.read";
         }
         if (path === "/v1/usage" && request.method === "GET") scope = "commands.read";
+        // Dashboard/owner push that tells a tablet to fetch and install the latest release.
+        if (path === "/v1/update-notify" && request.method === "POST") scope = "commands.write";
         if (group === "devices" && !action && !interaction) {
           if (!item && request.method === "GET") scope = "devices.read";
           if (UUID.test(item) && request.method === "DELETE") scope = "commands.write";
