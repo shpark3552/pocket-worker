@@ -298,6 +298,9 @@ el("disconnect").onclick=()=>run(async()=>{
   clear();
 });
 el("lang").onclick=()=>{lang=lang==="en"?"ko":"en";try{localStorage.setItem("pw-lang",lang);}catch{}draw();};
+// Keep the remaining turn time current while a screen turn is open (the controls are only re-drawn
+// when the turn itself changes, so an open text field keeps what was typed).
+setInterval(()=>{if(!document.hidden && !busy && job?.state==="RUNNING" && job.directTurn)draw();},15000);
 document.addEventListener("visibilitychange",()=>{if(document.hidden)watchReconnect();else if(connected)run(refresh);});
 window.addEventListener("online",()=>{if(connected && !document.hidden)run(refresh);});
 window.addEventListener("hashchange",enter);

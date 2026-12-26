@@ -389,3 +389,15 @@ test("a stop request ends a direct session after the grace period", async ()=>{
   assert.equal(cancelDue({state:"CANCEL_REQUESTED",updated:now-500}),now-500+CANCEL_GRACE_MS);
   assert.equal(cancelDue(null),null);
 });
+
+test("a direct session turn stays valid for ten minutes and is capped by the session deadline", async ()=>{
+  const {readTurn,DIRECT_TURN_TTL,TURN_TTL}=await import("../src/direct-control.js");
+  const now=Date.now(), turnId=randomUUID();
+  const view={turnId,inApp:true,currentApp:"Blog",text:[],controls:[]};
+  assert.equal(TURN_TTL,180000);
+  assert.equal(DIRECT_TURN_TTL,600000);
+  assert.equal(readTurn(view,now,now+3600000,true,true).expiresAt,new Date(now+180000).toISOString());
+  assert.equal(readTurn(view,now,now+3600000,true,true,false,DIRECT_TURN_TTL).expiresAt,new Date(now+600000).toISOString());
+  assert.equal(readTurn(view,now,now+60000,true,true,false,DIRECT_TURN_TTL).expiresAt,new Date(now+60000).toISOString());
+  assert.equal(readTurn(view,now,null,true,true,false,DIRECT_TURN_TTL).expiresAt,null);
+});

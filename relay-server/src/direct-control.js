@@ -17,6 +17,11 @@ const nodeId = value => {
 // Precise keys at the body cursor: line breaks, deletions and caret movement.
 const cursorKeys = new Set(["ENTER","BACKSPACE","DELETE","LEFT","RIGHT","UP","DOWN"]);
 export const BODY_TEXT_LIMIT = 4000;
+// A single screen turn waits this long for the operator's next action. A direct session belongs to a
+// remote operator who reads the phone picture before acting, so its turns last 10 minutes instead of
+// the 3-minute limit of ordinary jobs (the session deadline still caps every turn).
+export const TURN_TTL = 180_000;
+export const DIRECT_TURN_TTL = 10 * 60_000;
 // A stop request must not stay locked on a phone that never answers (for example while the
 // accessibility gesture callback is lost). After this grace the stop finishes without the phone.
 export const CANCEL_GRACE_MS = 12_000;
@@ -27,7 +32,7 @@ export function cancelDue(job) {
   return Math.min(job.deadline ?? Infinity, requested + CANCEL_GRACE_MS);
 }
 
-export function readTurn(raw, now, deadline, phone=false, operator=false, editorTools=false) {
+export function readTurn(raw, now, deadline, phone=false, operator=false, editorTools=false, turnTtl=TURN_TTL) {
   fields(raw,phone?["turnId","inApp","controls","text","currentApp","apps","bodyInput","editText","retryBodyTurnId","inspectBodyTurnId","pointer","pointText","enterKey"]:["turnId","inApp","controls","text"]);
   check(typeof raw.inApp==="boolean" && Array.isArray(raw.controls) && raw.controls.length<=32 &&
     Array.isArray(raw.text) && raw.text.length<=8,400,"INVALID_TURN");
@@ -49,7 +54,7 @@ export function readTurn(raw, now, deadline, phone=false, operator=false, editor
   if(phone)check(raw.inApp ? typeof raw.currentApp==="string" : raw.currentApp===undefined,400,"INVALID_TURN");
   if(raw.apps!==undefined)check(phone && !raw.inApp && Array.isArray(raw.apps) && raw.apps.length<=24,400,"INVALID_TURN");
   const apps=raw.apps?.map(name=>string(name,80));
-  return {turnId:id(raw.turnId),...(apps?{apps}:{}),inApp:raw.inApp,controls,text,...(raw.enterKey?{enterKey:true}:{}),...(raw.pointText?{pointText:true}:{}),...(raw.pointer?{pointer:true}:{}),...(raw.bodyInput?{bodyInput:true}:{}),...(raw.editText?{editText:true}:{}),...(raw.retryBodyTurnId?{retryBodyTurnId:raw.retryBodyTurnId}:{}),...(raw.inspectBodyTurnId?{inspectBodyTurnId:raw.inspectBodyTurnId}:{}),...(phone && raw.inApp?{currentApp:string(raw.currentApp,80)}:{}),expiresAt:deadline===null ? null : new Date(Math.min(now+180000,deadline)).toISOString()};
+  return {turnId:id(raw.turnId),...(apps?{apps}:{}),inApp:raw.inApp,controls,text,...(raw.enterKey?{enterKey:true}:{}),...(raw.pointText?{pointText:true}:{}),...(raw.pointer?{pointer:true}:{}),...(raw.bodyInput?{bodyInput:true}:{}),...(raw.editText?{editText:true}:{}),...(raw.retryBodyTurnId?{retryBodyTurnId:raw.retryBodyTurnId}:{}),...(raw.inspectBodyTurnId?{inspectBodyTurnId:raw.inspectBodyTurnId}:{}),...(phone && raw.inApp?{currentApp:string(raw.currentApp,80)}:{}),expiresAt:deadline===null ? null : new Date(Math.min(now+turnTtl,deadline)).toISOString()};
 }
 
 export function readAction(input) {

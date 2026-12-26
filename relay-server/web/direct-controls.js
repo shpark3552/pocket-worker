@@ -9,6 +9,12 @@ export function directControls(send,serverNow,readPreview) {
   let held=null, queuedLoad=null;
   document.addEventListener("visibilitychange",()=>{if(document.hidden)clearPreview();});
   const text=(en,ko)=>document.documentElement.lang==="ko"?ko:en;
+  function turnRemaining(expiresAt) {
+    const left=Math.max(0,Date.parse(expiresAt)-serverNow());
+    if(left<=0)return text("screen turn expired","화면 유효 시간 지남");
+    const min=Math.ceil(left/60000);
+    return min>=1 ? text(`${min} min left to act`,`남은 시간 ${min}분`) : text(`${Math.max(1,Math.ceil(left/1000))} sec left to act`,`남은 시간 ${Math.max(1,Math.ceil(left/1000))}초`);
+  }
   function button(label,fn,container=controls) {
     const b=document.createElement("button");b.type="button";b.textContent=label;b.onclick=fn;container.append(b);return b;
   }
@@ -60,7 +66,7 @@ export function directControls(send,serverNow,readPreview) {
         turn.retryBodyTurnId!==pendingBody.turn && turn.replacesTurnId!==pendingBody.turn))) pendingBody=null;
     if (turn && pendingBody) pendingBody.turn=turn.turnId;
     let hint=text("Open direct control to see the phone screen.","직접 제어를 열면 공기계 화면이 표시돼요.");
-    if(turn)hint="CURRENT_SCREEN · "+(turn.inApp ? turn.currentApp||app : text("Choose an app to open","열 앱을 선택하세요"));
+    if(turn)hint="CURRENT_SCREEN · "+(turn.inApp ? turn.currentApp||app : text("Choose an app to open","열 앱을 선택하세요"))+(turn.expiresAt?" · "+turnRemaining(turn.expiresAt):"");
     else if(job)hint=job.display_status||text("Reading the phone screen…","공기계 화면을 읽고 있어요.");
     if(job?.state==="DEVICE_LOCKED") hint+=" "+text("Wake and unlock the spare phone, then refresh its status.", "공기계 화면을 켜고 잠금을 해제한 뒤 상태를 새로고침하세요.");
     if (turn?.inspectBodyTurnId && job.display_status) hint=job.display_status;
@@ -243,7 +249,7 @@ export function directControls(send,serverNow,readPreview) {
           if(turn.editText) {
             const box=group(text("Fix text at the cursor","커서 위치의 글 고치기"));
             const note=document.createElement("p");
-            note.textContent=text("Type a phrase in “Text to find”, then move the cursor before or after it, or select it for a toolbar format. The key buttons press Enter, Backspace, Delete and the arrow keys at the cursor; “Fix text at the cursor” changes only the text right before the cursor.","‘찾을 문구’에 문장을 넣고 커서 옮기기·문구 선택으로 그 위치를 잡으세요. 키 버튼은 커서 자리에서 Enter·백스페이스·삭제·방향키를 누릅니다. ‘커서 앞 N글자 지우기·찾아 바꾸기’는 커서 바로 앞의 글자만 바꿉니다.");
+            note.textContent=text("Type a phrase in “Text to find”, then move the cursor before or after it, or select it for a toolbar format. The key buttons press Enter, Backspace, Delete and the arrow keys at the cursor; “Fix text at the cursor” changes only the text right before the cursor. While editing, 취소 can leave the editor without showing the save dialog — check “임시 저장된 글” before leaving.","‘찾을 문구’에 문장을 넣고 커서 옮기기·문구 선택으로 그 위치를 잡으세요. 키 버튼은 커서 자리에서 Enter·백스페이스·삭제·방향키를 누릅니다. ‘커서 앞 N글자 지우기·찾아 바꾸기’는 커서 바로 앞의 글자만 바꿉니다. 편집 중 ‘취소’는 임시저장 대화상자 없이 바로 나갈 수 있으니 나가기 전에 ‘임시 저장된 글’을 확인하세요.");
             box.append(note);
             const countLabel=document.createElement("label"),count=document.createElement("input");
             countLabel.textContent=text("Characters to delete (1–200)","지울 글자 수 (1~200)");

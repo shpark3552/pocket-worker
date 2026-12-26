@@ -1,7 +1,7 @@
 import { requestPreview, receivePreview } from "./pointer-preview.js";
 import { attachMirror, endMirror, revokeMirror, signalMirror } from "./mirror.js";
 import { migrateDelegates, manage, authorization, budget, delegateView, serveDelegate } from "./delegates.js";
-import { CANCEL_GRACE_MS, cancelDue, readTurn, sessionRoute, submitAction } from "./direct-control.js";
+import { CANCEL_GRACE_MS, DIRECT_TURN_TTL, cancelDue, readTurn, sessionRoute, submitAction } from "./direct-control.js";
 import { DurableObject } from "cloudflare:workers";
 import { Usage, nextReset } from "./usage.js";
 import { DAY, DIRECT_SESSION_LIFETIME, JOB_LIFETIME, PHOTO_LIMIT, PHOTO_TYPES, TERMINAL, Fault, bodyText, check, failure, fields, id, json, parse, photoName, photoSignature, string } from "./common.js";
@@ -724,7 +724,7 @@ export class OwnerRelay extends DurableObject {
           delete job.directTurn;
           if (e.directTurn !== undefined) {
             check(isDirect(job) && peer.direct && (job.controlScope!=="phone" || peer.phoneControl) && (!job.operator || peer.operator) && e.state==="RUNNING" && (e.step>(job.directStep || 0) || job.recovery?.turnId && e.step===job.directStep),409,"DIRECT_TURN_UNAVAILABLE");
-            const turn=readTurn(e.directTurn,now,job.deadline,job.controlScope==="phone",job.operator===true,peer.editorTools===true);
+            const turn=readTurn(e.directTurn,now,job.deadline,job.controlScope==="phone",job.operator===true,peer.editorTools===true,job.directSession ? DIRECT_TURN_TTL : undefined);
             check(job.lastDirect?.turnId!==turn.turnId && job.recovery?.turnId!==turn.turnId,409,"TURN_ALREADY_USED");
             if (turn.retryBodyTurnId) check(job.lastDirect?.bodyInput && turn.retryBodyTurnId===job.lastDirect.turnId,409,"INVALID_BODY_RETRY");
             if (turn.inspectBodyTurnId) {

@@ -13,6 +13,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
@@ -24,6 +25,15 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
                   private val device: () -> AgentDevice? = { AgentAccessibilityService.current },
                   private val provider: LLMProvider? = null,
                   private val progress: (JSONObject) -> Unit = {}) {
+    companion object {
+        // Whole-action watchdog. Every built-in wait is shorter (gesture 4s, screenshot 5s, text check
+        // 2.2s), so only a genuinely stuck action reaches this limit and the session recovers instead
+        // of staying on "확인 중" until the session expires.
+        internal const val ACTION_TIMEOUT_MS = 25_000L
+        // A direct session turn belongs to a remote operator who reads the picture before acting, so
+        // it stays valid for 10 minutes (still capped by the session deadline) instead of 3 minutes.
+        internal const val DIRECT_TURN_WAIT_MS = 10 * 60_000L
+    }
     val id = command.getString("commandId")
     private val sequence = java.util.concurrent.atomic.AtomicInteger(command.optInt("seq"))
     private var step = command.optInt("step")
@@ -115,7 +125,8 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
     private suspend fun nextDirect(service: AgentDevice, view: Observation, apps: Map<String, String>): JSONObject {
         val canPoint = directSession && phoneOperator && command.optBoolean("supportsPointer") && service.pointerAvailable(view)
         val turn = DirectTurn(view, if (phoneControl) null else apps.keys.single(), apps.takeIf { phoneControl }, pointAtBody = canPoint)
-        val until = if (persistentDirect) null else android.os.SystemClock.elapsedRealtime() + 180_000
+        val until = if (persistentDirect) null else android.os.SystemClock.elapsedRealtime() +
+            (if (directSession) DIRECT_TURN_WAIT_MS else 180_000L)
         val status = directRetryHint ?: t(R.string.direct_ready,directApp ?: apps[view.pkg] ?: t(R.string.direct_phone))
         val screen = turn.packet()
         val pointer = canPoint && screen.optBoolean("inApp")
@@ -287,6 +298,14 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
             report("OUTCOME_UNKNOWN",t(R.string.tap_unconfirmed))
             ledger("done")
             return false
+        }
+        if (directSession && e.resource == R.string.action_timed_out) {
+            // No tap or gesture went out (that case ends as OUTCOME_UNKNOWN above), so nothing on the
+            // phone changed. Drop the stuck action and offer the current screen again with a hint.
+            takingAction = false
+            ledger("observing")
+            directRetryHint = t(R.string.direct_action_timeout)
+            return true
         }
         if (directSession && e.resource == R.string.gesture_timed_out) {
             // Android never answered dispatchGesture. No text or tap result is assumed: read the
@@ -533,9 +552,14 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
                                     report("OUTCOME_UNKNOWN",t(R.string.app_open_unconfirmed,selectedApps.getValue(pkg)))
                                     return
                                 }
-                            } else service.perform(live,fresh,approval) {
-                                guard()
-                                tapSubmitted = true
+                            } else {
+                                val finished = withTimeoutOrNull(ACTION_TIMEOUT_MS) {
+                                    service.perform(live,fresh,approval) {
+                                        guard()
+                                        tapSubmitted = true
+                                    }
+                                }
+                                if (finished == null) throw ManualAction(R.string.action_timed_out)
                             }
                             staleAttempts = 0
                             ledger("acted")

@@ -139,3 +139,11 @@ A paired whole-phone operator turn that also offers `bodyInput: true` may carry 
 `POST /v1/update-notify` with `{"deviceId":"…"}` (controller scope `commands.write`) sends `{"type":"UPDATE_NOTIFY"}` over that device's worker socket. The phone then reads `/app-release` again, downloads the APK in the background and posts an install notification.
 
 In a direct session, a `SELECT_TEXT`, `MOVE_CURSOR` or `REPLACE_TEXT` action whose phrase is not in the paragraph at the cursor (`edit_not_found`) no longer ends the session. Nothing was changed: the phone stays in `RUNNING`, reports the next turn with a hint in `display_status`, and the operator can tap the right paragraph and retry.
+
+### Fork beta 43: action watchdog and ten-minute direct turns
+
+A direct-control action that has not finished on the phone within 25 seconds no longer leaves the session waiting on `확인 중`. If a tap or gesture was already sent, the phone ends the session safely as `OUTCOME_UNKNOWN` and never retries it. Otherwise (nothing was typed or tapped) the phone stays in `RUNNING`, reports the next turn with a hint in `display_status`, and reads the current screen again. The built-in waits stay shorter (gesture 4 s, screenshot 5 s, text check 2.2 s), so the watchdog only fires on a genuinely stuck action.
+
+A screen turn of a direct session (`directSession: true`) now stays valid for 10 minutes (`directTurn.expiresAt` = now + 600 000 ms, still capped by the session deadline) instead of 3 minutes, and the phone waits the same 10 minutes for the operator's next action. Ordinary non-direct jobs keep the 3-minute turn. The control page shows the remaining turn time (`남은 시간 N분`) and refreshes it every 15 seconds while a turn is open. Session lifetime (60 minutes), the 200-step budget and the 12-second stop grace are unchanged.
+
+The tablet worker service also checks `GET /app-release` in the background: right after connecting, after each job, and every six hours (the app throttles repeated checks itself), so the update banner and notification appear without opening the app screen.

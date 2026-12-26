@@ -99,6 +99,15 @@ class WorkerForegroundService : Service() {
             val keepAlive = getSystemService(PowerManager::class.java)
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PocketWorker:relay").apply { setReferenceCounted(false) }
             runCatching { keepAlive.acquire() }.onFailure { log("KeepAlive " + RelayDiagnostics.describe(it)) }
+            // The one-tap updater used to check only while the app screen was open. The worker service
+            // runs all night on the tablet, so it checks too: right after connecting and then every
+            // six hours (AppUpdater throttles repeated checks itself).
+            val updater = launch {
+                while (isActive) {
+                    runCatching { AppUpdater.checkInBackground(applicationContext, RelayApi(store)) }
+                    delay(6 * 60 * 60_000L)
+                }
+            }
             try {
                 RelayClient(RelayApi(store)).run(::log, state = { online, issue ->
                     if (isActive) {
@@ -122,6 +131,7 @@ class WorkerForegroundService : Service() {
                             currentEngine = null
                             activeStep.value = null
                             if (lock.isHeld) lock.release()
+                            runCatching { AppUpdater.checkInBackground(applicationContext, RelayApi(store)) }
                         }
                     }
                 }
@@ -135,6 +145,7 @@ class WorkerForegroundService : Service() {
             }
             catch (e: Exception) { log(tr(R.string.session_end) + " · " + RelayDiagnostics.describe(e)) }
             finally {
+                updater.cancel()
                 runCatching { if (keepAlive.isHeld) keepAlive.release() }
                 runCatching { networks?.close() }
                 if (isActive) stopSelf()
