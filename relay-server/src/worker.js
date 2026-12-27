@@ -254,6 +254,8 @@ export default {
           scope = "devices.read";
         }
         if (path === "/v1/usage" && request.method === "GET") scope = "commands.read";
+        // Owner-only diagnostic log of the worker's last 50 events (no device log needed).
+        if (path === "/v1/diag-log" && request.method === "GET") scope = "commands.read";
         // Dashboard/owner push that tells a tablet to fetch and install the latest release.
         if (path === "/v1/update-notify" && request.method === "POST") scope = "commands.write";
         if (group === "devices" && !action && !interaction) {

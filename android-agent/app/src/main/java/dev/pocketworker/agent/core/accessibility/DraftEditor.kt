@@ -254,10 +254,17 @@ private fun Observation.buttonGuard(selected: ClickControl, chrome: List<String>
 }
 
 // The text a screen shows: walked node labels plus the editor chrome and pane titles. Used for the
-// one draft-cleanup exception (Naver Blog 임시저장 목록의 선택 삭제).
+// one draft-cleanup exception (Naver Blog 임시저장 목록의 선택 삭제) when no raw walk is available.
 private fun Observation.screenTexts(): List<String> =
     nodes.values.flatMap { node -> listOfNotNull(node.text?.toString(), node.contentDescription?.toString()) } + editorChrome() + panes
-internal fun Observation.draftDeleteScreen(): Boolean = isDraftDeleteScreen(pkg, screenTexts())
+
+// The raw tree labels collected by the walk (all windows of the app, not cut by the summary node
+// budget) are what the draft-cleanup check uses: the 임시저장 list's bottom bar (선택 삭제) sits
+// below the summary node cut (maxNodes), so an observation summary alone said false on the phone.
+internal fun Observation.draftDeleteTexts(): List<String> =
+    if (rawTexts.isNotEmpty()) rawTexts + panes + editorChrome() else screenTexts()
+internal fun Observation.draftDeleteEvidence(): DraftDeleteEvidence = draftDeleteEvidence(pkg, draftDeleteTexts())
+internal fun Observation.draftDeleteScreen(): Boolean = draftDeleteEvidence().allowed
 
 internal fun Observation.recoverableClickBlock(action: JSONObject): PointerBlocked? {
     val chrome = editorChrome() + panes
@@ -314,7 +321,7 @@ internal fun Observation.operatorNeedsOwner(action: JSONObject, label: String?):
         "POINTER_TAP" -> !bodyImeAllowed || body.optBoolean("truncated") && !body.optBoolean("previewChecked")
         "TYPE_AT_POINT" -> body.optBoolean("truncated") || !bodyImeAllowed
         "ENTER" -> !bodyImeAllowed
-        "TYPE_BODY", "DELETE_CHARS", "REPLACE_TEXT", "KEY", "MOVE_CURSOR", "SELECT_TEXT" -> cursorBody == null
+        "TYPE_BODY", "DELETE_CHARS", "REPLACE_TEXT", "KEY", "MOVE_CURSOR", "SELECT_TEXT", "SELECT_RANGE" -> cursorBody == null
         "TYPE" -> {
             val field = nodes[id] ?: return true
             if (id == bodyAnchor?.id) return false
@@ -330,7 +337,7 @@ internal fun Observation.operatorNeedsOwner(action: JSONObject, label: String?):
             val reward = isRewardAction(caption)
             val content = blogContent && isBlogContentLabel(caption)
             if (body.optBoolean("truncated") && !navigationLabel.matches(caption) && !dismissPopup(caption) &&
-                !isDraftLabel(caption) && !reward && !content) return true
+                !isDraftLabel(caption) && !reward && !content && !draftDelete) return true
             if (content) return false
             if (draftDelete) return false
             buttonGuard(selected, chrome, draftDelete) != null

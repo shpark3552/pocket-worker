@@ -427,3 +427,31 @@ test("a selection can span several paragraphs and a range uses start and end phr
   assert.throws(()=>readAction({type:"SELECT_RANGE",from:"시작",to:"끝",nodeId:"r.1"}));
   assert.throws(()=>readAction({type:"SELECT_RANGE",from:"x".repeat(201),to:"끝"}));
 });
+
+test("the device diagnostic log keeps only bounded scalar entries from known keys", async ()=>{
+  const {readDiag,parseDiag,DIAG_LIMIT,DIAG_CHARS}=await import("../src/diag.js");
+  assert.equal(DIAG_LIMIT,50);
+  const raw=[
+    {event:"observe",at:1700000000000,ms:120,ok:true,nodes:320,truncated:false,pkg:"com.nhn.android.blog",note:{nested:1}},
+    {event:"select_range",reason:"from_not_found",windowLen:3999,caret:1234,startAbs:-1,deep:"x".repeat(300)},
+    {event:" ",ms:1},{ms:5},{event:""},null,"text",{event:"pointer_blocked",label:"N Pay 결제",extra:["a"]}
+  ];
+  const diag=readDiag(raw);
+  assert.equal(diag.length,3);
+  assert.deepEqual(Object.keys(diag[0]).sort(),["at","event","ms","nodes","ok","pkg","truncated"]);
+  assert.equal(diag[1].deep.length,96);
+  assert.equal(diag[2].label,"N Pay 결제");
+  assert.equal(diag[2].extra,undefined);
+  assert.deepEqual(readDiag("not an array"),[]);
+  assert.deepEqual(readDiag(null),[]);
+  assert.deepEqual(parseDiag("{}"),[]);
+  assert.deepEqual(parseDiag("broken"),[]);
+  assert.deepEqual(parseDiag(JSON.stringify(diag)),diag);
+  // only the newest fifty survive, and the stored text stays inside the size budget
+  const many=Array.from({length:70},(_,i)=>({event:"step",ms:i,detail:"가".repeat(80)}));
+  const newest=readDiag(many);
+  assert.equal(newest.length,50);
+  assert.equal(newest[0].ms,20);
+  assert.equal(newest[49].ms,69);
+  assert.ok(JSON.stringify(newest).length<=DIAG_CHARS);
+});

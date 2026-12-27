@@ -427,6 +427,8 @@
     <string name="direct_select_range">본문에서 시작 문구부터 끝 문구까지 선택합니다.</string>
     <string name="edit_not_found">커서 바로 앞에서 바꿀 문구를 찾지 못해 아무것도 바꾸지 않았어요. 바꿀 문구 맨 뒤에 커서를 놓고 다시 시도해 주세요.</string>
     <string name="direct_edit_not_found">보이는 본문에서 문구를 찾지 못해 아무것도 바꾸지 않았어요. 문구가 있는 문단(또는 여러 줄)을 다시 탭한 뒤 시도해 주세요.</string>
+    <string name="edit_range_failed">선택을 적용하지 못해 아무것도 바꾸지 않았어요.</string>
+    <string name="direct_edit_range_failed">범위 선택을 적용하지 못해 본문은 그대로예요. 줄을 다시 탭한 뒤 시도하거나, 줄마다 문구 선택으로 하나씩 적용해 주세요.</string>
     <string name="update_channel">앱 업데이트</string>
     <string name="update_available">새 버전(%1$s)이 준비됐어요</string>
     <string name="update_available_hint">한 번 누르면 내려받아 안드로이드 업데이트 화면을 열어요. 마지막 ‘업데이트’ 확인만 직접 누르면 끝나요.</string>

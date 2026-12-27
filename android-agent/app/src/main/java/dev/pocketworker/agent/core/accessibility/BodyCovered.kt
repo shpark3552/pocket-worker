@@ -28,7 +28,7 @@ internal fun AccessibilityWindowInfo.screenRegion(): Region = if (Build.VERSION.
     else Region(Rect().also(::getBoundsInScreen))
 
 internal fun AgentAccessibilityService.requireBodyPointVisible(windowId: Int, point: Point) {
-    val visibleWindows = windows
+    val visibleWindows = currentWindows()
     val target = visibleWindows.firstOrNull { it.id == windowId } ?: throw ScreenChanged()
     if (!Rect().also(target::getBoundsInScreen).contains(point.x, point.y)) throw ManualAction(R.string.pointer_hint)
     val blocker = visibleWindows.asSequence().filter { it.layer > target.layer && it.screenRegion().contains(point.x,point.y) }

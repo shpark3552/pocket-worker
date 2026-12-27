@@ -76,12 +76,12 @@ internal fun AgentAccessibilityService.enterOffered(view: Observation): Boolean 
 internal suspend fun AgentAccessibilityService.sendEditorEnter(source: Observation) {
     val fresh = observe()
     if (Build.VERSION.SDK_INT < 30 || !enterOffered(fresh) || fresh.pkg != source.pkg || fresh.window != source.window) throw ManualAction(R.string.no_field)
-    val active = rootInActiveWindow ?: throw ScreenChanged()
+    val active = rootNow() ?: throw ScreenChanged()
     if (active.windowId != fresh.window || active.packageName?.toString() != fresh.pkg) throw ScreenChanged()
     if (Build.VERSION.SDK_INT < 33) {
         val field = fresh.enterField() ?: throw ManualAction(R.string.no_field)
         val enter = nodeEnterAction(field) ?: throw ManualAction(R.string.no_field)
-        if (!field.performAction(enter.id)) throw ManualAction(R.string.no_field)
+        if (!field.performActionNow(enter.id)) throw ManualAction(R.string.no_field)
         return
     }
     enableComposerIme(true)
@@ -100,25 +100,24 @@ internal suspend fun AgentAccessibilityService.sendEditorEnter(source: Observati
         if (!bound || chosen < 0) return false
         val connection = inputMethod?.currentInputConnection ?: return false
         if (chosen == PLAIN_ENTER) {
-            connection.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
-            connection.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
-        } else connection.performEditorAction(chosen)
+            connection.sendKeyIpc(KeyEvent.KEYCODE_ENTER)
+        } else connection.performEditorActionIpc(chosen)
         return true
     }
     if (submitBound(1)) return
     val field = fresh.enterField() ?: throw ManualAction(R.string.no_field)
     val id = fresh.nodes.entries.firstOrNull { it.value == field }?.key
-    field.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+    field.performActionNow(AccessibilityNodeInfo.ACTION_FOCUS)
     if (submitBound(600)) return
     val enter = nodeEnterAction(field)
-    if (enter != null && field.refresh() && field.performAction(enter.id)) return
+    if (enter != null && field.refreshNow() && field.performActionNow(enter.id)) return
     if (id != null) {
         val bounds = field.screenBounds()
         val point = Point(bounds.centerX(), bounds.centerY())
         if (!bounds.isEmpty && fresh.clearPoint(id, point.x, point.y) && bodyPointVisible(fresh.window, point)) {
             gesture(Path().apply { moveTo(point.x.toFloat(), point.y.toFloat()) }, 75)
             if (submitBound(2000)) return
-            if (field.refresh() && nodeEnterAction(field)?.let { field.performAction(it.id) } == true) return
+            if (field.refreshNow() && nodeEnterAction(field)?.let { field.performActionNow(it.id) } == true) return
         }
     }
     throw ManualAction(R.string.no_field)
@@ -143,9 +142,9 @@ internal suspend fun AgentAccessibilityService.typeAtPoint(source: Observation, 
                 delay(80)
                 val current = observe()
                 if (current.pkg != source.pkg || current.window != source.window || current.operatorNeedsOwner(action,null)) throw ScreenChanged()
-                val root = rootInActiveWindow ?: throw ScreenChanged()
+                val root = rootNow() ?: throw ScreenChanged()
                 val editor = inputMethod?.currentInputEditorInfo ?: continue
-                val focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                val focus = root.focusInputNow()
                 if (focus?.isPassword == true || focus?.titleField() == true || editor.packageName != source.pkg ||
                     !ordinaryTextType(editor.inputType) || !ordinaryBodyMetadata(editor.hintText) || !ordinaryBodyMetadata(editor.fieldName)) continue
                 val resource=if (editor.fieldId>0) runCatching { packageManager.getResourcesForApplication(source.pkg).getResourceName(editor.fieldId) }.getOrNull() else null
@@ -163,19 +162,19 @@ internal suspend fun AgentAccessibilityService.typeAtPoint(source: Observation, 
         } ?: throw ManualAction(R.string.selected_cursor_missing)
         val method = inputMethod ?: throw ManualAction(R.string.selected_cursor_missing)
         val connection = method.currentInputConnection ?: throw ManualAction(R.string.selected_cursor_missing)
-        val root = rootInActiveWindow ?: throw ScreenChanged()
+        val root = rootNow() ?: throw ScreenChanged()
         if (root.windowId != source.window || root.packageName?.toString()!=source.pkg || method.currentInputEditorInfo !== binding) throw ScreenChanged()
         val text = action.getString("text")
         val tail = text.takeLast(96)
-        val prior = connection.getSurroundingText(tail.length,0,0)
+        val prior = connection.surroundingIpc(tail.length, 0)
         val expected = prior?.takeIf { it.offset>=0 && it.selectionStart>=0 && it.selectionEnd>=0 }?.let { it.offset+minOf(it.selectionStart,it.selectionEnd)+text.length }
         if (method.currentInputEditorInfo !== binding) throw ScreenChanged()
-        connection.commitText(text,1,null)
+        connection.commitTextIpc(text, 1)
         val verified = withTimeoutOrNull(1800) {
             while (true) {
                 delay(90)
                 if (method.currentInputEditorInfo !== binding) return@withTimeoutOrNull false
-                val sample = connection.getSurroundingText(tail.length,0,0) ?: continue
+                val sample = connection.surroundingIpc(tail.length, 0) ?: continue
                 val caret = sample.selectionEnd
                 if (caret in tail.length..sample.text.length && sample.selectionStart == caret &&
                     sample.text.subSequence(caret-tail.length,caret).toString()==tail && (expected==null || sample.offset<0 || sample.offset+caret==expected)) break

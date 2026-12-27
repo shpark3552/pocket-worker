@@ -13,6 +13,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import dev.pocketworker.agent.core.SecureStore
 import dev.pocketworker.agent.core.agent.AgentEngine
+import dev.pocketworker.agent.core.diag.DiagLog
 import dev.pocketworker.agent.core.update.AppUpdater
 import dev.pocketworker.agent.ui.MainActivity
 import kotlinx.coroutines.*
@@ -67,6 +68,8 @@ class WorkerForegroundService : Service() {
     private fun log(message: String) { logs.update { (it + message).takeLast(60) } }
     override fun onCreate() {
         super.onCreate()
+        DiagLog.init(this)
+        DiagLog.record("service_start", "version" to dev.pocketworker.agent.BuildConfig.VERSION_NAME)
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel(channel,tr(R.string.worker_channel),NotificationManager.IMPORTANCE_LOW))
         scope.launch(Dispatchers.Main.immediate) {
@@ -132,22 +135,37 @@ class WorkerForegroundService : Service() {
                     }
                 }, network = networks?.current, transport = { networks?.transport() ?: "UNKNOWN" }) { ws, frames ->
                     val inbox = PhotoInbox(applicationContext, store, ws::send, ::log)
-                    runWorkerCommands(frames, { msg -> AgentEngine(store, msg, ws::send, ::log, progress = ::progress) },
-                        onPhoto = { photo -> inbox.handle(photo) },
-                        onUpdate = { message -> AppUpdater.acceptPush(applicationContext, RelayApi(store), message) },
-                        onAbandoned = { releaseDetachedJobLock() }) { engine ->
-                        currentEngine = engine
-                        val lock = acquireJobLock(engine.wakeLockMillis)
-                        try {
-                            engine.run()
-                        } catch (e: CancellationException) { throw e }
-                        catch (e: Exception) { log(e.message?.take(120) ?: tr(R.string.job_end)) }
-                        finally {
-                            if (currentEngine === engine) currentEngine = null
-                            activeStep.value = null
-                            releaseJobLock(lock)
-                            runCatching { AppUpdater.checkInBackground(applicationContext, RelayApi(store)) }
+                    // The diagnostic ring rides on the same device socket: it is flushed once right
+                    // after connecting and then only when a new record was added.
+                    DiagLog.sender = { frame -> ws.send(frame) }
+                    DiagLog.flushNow()
+                    val diagFlusher = CoroutineScope(SupervisorJob() + Dispatchers.Default).launch {
+                        while (isActive) {
+                            delay(2_500)
+                            DiagLog.flushIfChanged()
                         }
+                    }
+                    try {
+                        runWorkerCommands(frames, { msg -> AgentEngine(store, msg, ws::send, ::log, progress = ::progress) },
+                            onPhoto = { photo -> inbox.handle(photo) },
+                            onUpdate = { message -> AppUpdater.acceptPush(applicationContext, RelayApi(store), message) },
+                            onAbandoned = { releaseDetachedJobLock() }) { engine ->
+                            currentEngine = engine
+                            val lock = acquireJobLock(engine.wakeLockMillis)
+                            try {
+                                engine.run()
+                            } catch (e: CancellationException) { throw e }
+                            catch (e: Exception) { log(e.message?.take(120) ?: tr(R.string.job_end)) }
+                            finally {
+                                if (currentEngine === engine) currentEngine = null
+                                activeStep.value = null
+                                releaseJobLock(lock)
+                                runCatching { AppUpdater.checkInBackground(applicationContext, RelayApi(store)) }
+                            }
+                        }
+                    } finally {
+                        diagFlusher.cancel()
+                        DiagLog.sender = null
                     }
                 }
             } catch (e: CancellationException) { throw e }

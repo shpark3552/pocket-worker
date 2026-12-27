@@ -5,6 +5,7 @@ import dev.pocketworker.agent.tr
 import dev.pocketworker.agent.AppLanguage
 import dev.pocketworker.agent.core.SecureStore
 import dev.pocketworker.agent.core.accessibility.*
+import dev.pocketworker.agent.core.diag.DiagLog
 import dev.pocketworker.agent.core.llm.*
 import dev.pocketworker.agent.core.network.HttpFailure
 import kotlinx.coroutines.CancellationException
@@ -300,6 +301,8 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
     }
 
     private suspend fun handleManualAction(e: ManualAction): Boolean {
+        DiagLog.record("manual_action", "exc" to e.javaClass.simpleName, "msg" to (e.message ?: "").take(80),
+            "step" to step, "live" to takingAction, "tap" to tapSubmitted)
         if (directSession && e.resource == R.string.node_action_unanswered) {
             // The button action was handed to the app but never answered in time (for example a
             // WebView still loading). Nothing is retried automatically: the current screen is read
@@ -339,6 +342,16 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
             lastBodyTurn = null
             ledger("observing")
             directRetryHint = t(R.string.direct_edit_not_found)
+            return true
+        }
+        if (directSession && e is EditRangeFailed) {
+            // The range/phrase selection could not be applied: phrase missing or reversed, the editor
+            // rejected it, or it timed out. No text was changed, so the session stays alive and the
+            // next turn carries the exact reason code (edit_range_failed:<reason>).
+            takingAction = false
+            lastBodyTurn = null
+            ledger("observing")
+            directRetryHint = t(R.string.direct_edit_range_failed) + " (edit_range_failed:" + e.reason.take(40) + ")"
             return true
         }
         val stalePicture = pictureTap && e.resource in setOf(R.string.pointer_frame_expired,
@@ -569,12 +582,15 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
                                     return
                                 }
                             } else {
+                                val actionStarted = android.os.SystemClock.elapsedRealtime()
                                 val finished = withTimeoutOrNull(ACTION_TIMEOUT_MS) {
                                     service.perform(live,fresh,approval) {
                                         guard()
                                         tapSubmitted = true
                                     }
                                 }
+                                DiagLog.record("action", "type" to type, "step" to step,
+                                    "ms" to (android.os.SystemClock.elapsedRealtime() - actionStarted), "ok" to (finished != null))
                                 if (finished == null) throw ManualAction(R.string.action_timed_out)
                             }
                             staleAttempts = 0
@@ -627,6 +643,7 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
         catch (e: CancellationException) { throw e }
         catch (e: Exception) {
             val reason = if (e is HttpFailure && e.status == 429) t(R.string.model_limit) else (e.message ?: t(R.string.run_error))
+            DiagLog.record("engine_error", "exc" to e.javaClass.simpleName, "msg" to (e.message ?: "").take(80), "step" to step)
             report(if (takingAction) "OUTCOME_UNKNOWN" else "FAILED",reason.take(180),ack=false)
         } finally {
             if (!abandoned) kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { device()?.releaseApps(id) }

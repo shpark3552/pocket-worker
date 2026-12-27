@@ -103,14 +103,14 @@ private fun <T> AgentAccessibilityService.withEditorDetails(view: Observation, r
     val flag = AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
     val added = info.flags and flag == 0
     try {
-        if (added) serviceInfo = info.apply { flags = flags or flag }
+        if (added) applyServiceInfo(info.apply { flags = flags or flag })
         clearCache()
         unlocked()
-        val root = rootInActiveWindow ?: throw ScreenChanged()
+        val root = rootNow() ?: throw ScreenChanged()
         if (root.windowId != view.window || root.packageName?.toString() != view.pkg) throw ScreenChanged()
         read(root)
     } finally {
-        if (added) serviceInfo?.let { current -> serviceInfo = current.apply { flags = flags and flag.inv() } }
+        if (added) serviceInfo?.let { current -> applyServiceInfo(current.apply { flags = flags and flag.inv() }) }
         clearCache()
     }
 }
@@ -189,16 +189,16 @@ private fun liveBodyTarget(view: Observation, root: AccessibilityNodeInfo, targe
 
 private fun fieldAtCursor(view: Observation, root: AccessibilityNodeInfo, target: BodyFocusTarget, editorId: String? = null,
     hit: () -> BodyFocusTarget? = { liveBodyTarget(view,root,target) }): AccessibilityNodeInfo? {
-    val focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+    val focus = root.focusInputNow()
     if (focus?.isPassword == true || focus?.titleField() == true || focus?.isInputField() == true && !focus.ordinaryBodyField()) return null
     val original = target.field
     if (original != null && focus != null && focus.ordinaryBodyField() && focus.under(original)) return focus
     val live = hit()
     val atPoint = live?.field
     val boundAtPoint = editorId != null && atPoint?.viewIdResourceName == editorId &&
-        root.findAccessibilityNodeInfosByViewId(editorId).filter { it.isVisibleToUser && it.isInputField() }.singleOrNull() == atPoint
+        root.findByViewIdNow(editorId).filter { it.isVisibleToUser && it.isInputField() }.singleOrNull() == atPoint
     if (atPoint != null && (atPoint.isFocused || boundAtPoint) && (focus == null || atPoint.under(focus))) {
-        if (original == null || atPoint.under(original) || !original.refresh() || !original.isVisibleToUser || original.screenBounds().isEmpty) return atPoint
+        if (original == null || atPoint.under(original) || !original.refreshNow() || !original.isVisibleToUser || original.screenBounds().isEmpty) return atPoint
     }
     if (focus == null || original != null) return null
     if (target.surface != null && focus.under(target.surface) &&
@@ -212,7 +212,7 @@ internal fun AgentAccessibilityService.pointFocus(view: Observation, target: Bod
         val live by lazy(LazyThreadSafetyMode.NONE) { liveBodyTarget(view,root,target) }
         val candidate = fieldAtCursor(view,root,target,editorId) { live }
         val peers = target.otherFields + live?.otherFields.orEmpty()
-        val focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        val focus = root.focusInputNow()
         if (peers.any { it.isFocused || focus?.under(it) == true ||
                 editorId != null && it.viewIdResourceName == editorId && candidate?.viewIdResourceName != editorId }) {
             return@withEditorDetails PointFocus.OTHER_FIELD
@@ -220,7 +220,7 @@ internal fun AgentAccessibilityService.pointFocus(view: Observation, target: Bod
         if (candidate != null && (candidate != target.surface || peers.none { it.under(candidate) })) return@withEditorDetails PointFocus.FIELD
         if (live == null) {
             val p = target.point
-            val resizedForIme = !root.screenBounds().contains(p.x,p.y) && windows.any { win ->
+            val resizedForIme = !root.screenBounds().contains(p.x,p.y) && currentWindows().any { win ->
                 win.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD && Rect().also(win::getBoundsInScreen).contains(p.x,p.y)
             }
             if (!resizedForIme) return@withEditorDetails PointFocus.CONFLICT
@@ -245,7 +245,7 @@ internal enum class PointFocus { FIELD, EDITOR_PROXY, HOST, TITLE, OTHER_FIELD, 
 internal fun AgentAccessibilityService.confirmSelectedBody(view: Observation, target: BodyFocusTarget, text: String, keyboardVerified: Boolean): Boolean {
     if (!observe().sameCursorComposer(view, requireTitle = false)) return false
     return withEditorDetails(view) { root ->
-        val field = fieldAtCursor(view,root,target) ?: root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf {
+        val field = fieldAtCursor(view,root,target) ?: root.focusInputNow()?.takeIf {
             keyboardVerified && it.ordinaryBodyField() && (!it.isVisibleToUser || it.screenBounds().tinyEditor() || !Rect.intersects(it.screenBounds(),root.screenBounds()))
         } ?: return@withEditorDetails false
         if (!field.ordinaryBodyField() || field.isShowingHintText) return@withEditorDetails false
@@ -264,12 +264,12 @@ internal fun AgentAccessibilityService.focusNextBody(source: Observation, target
     val expected = target?.field ?: return false
     return withEditorDetails(source) { root ->
         val title = source.cursorBody?.title ?: return@withEditorDetails false
-        if (root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) != title) return@withEditorDetails false
+        if (root.focusInputNow() != title) return@withEditorDetails false
         val next = localBodyTarget(source, root) ?: return@withEditorDetails false
         val field = next.field ?: return@withEditorDetails false
         val focus = AccessibilityNodeInfo.AccessibilityAction.ACTION_FOCUS
         field == expected && field.ordinaryBodyField() && field.isFocusable && focus in field.actionList &&
-            bodyPointVisible(source.window, next.point) && field.performAction(focus.id)
+            bodyPointVisible(source.window, next.point) && field.performActionNow(focus.id)
     }
 }
 
@@ -280,21 +280,21 @@ internal suspend fun AgentAccessibilityService.fillFocusedEmptyBody(source: Obse
     if (!fresh.sameCursorComposer(source, requireTitle = false)) throw ScreenChanged()
     val field = withEditorDetails(source) { root ->
         val candidate = if (selected) fieldAtCursor(source,root,target) else {
-            localBodyTarget(source, root)?.field?.takeIf { it == target.field && root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) == it }
+            localBodyTarget(source, root)?.field?.takeIf { it == target.field && root.focusInputNow() == it }
         } ?: return@withEditorDetails null
-        if (!candidate.refresh() || !candidate.isFocused || !candidate.ordinaryBodyField() || !candidate.supportsSetText() ||
+        if (!candidate.refreshNow() || !candidate.isFocused || !candidate.ordinaryBodyField() || !candidate.supportsSetText() ||
             !ordinaryTextType(candidate.inputType) && !(selected && candidate.inputType == InputType.TYPE_NULL && candidate.hasBodyLabel()) ||
             !candidate.isShowingHintText && !candidate.text.isNullOrEmpty() || !bodyPointVisible(source.window,target.point)) return@withEditorDetails null
         val keyboard = inputMethod?.currentInputEditorInfo
         if (keyboard?.packageName == source.pkg && keyboard.inputType != InputType.TYPE_NULL && !ordinaryTextType(keyboard.inputType)) return@withEditorDetails null
         val args = android.os.Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
-        candidate.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        candidate.performActionNow(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
         candidate
     } ?: return false
     val confirmed = kotlinx.coroutines.withTimeoutOrNull(1800) {
         while (true) {
             val matches = try { withEditorDetails(source) {
-                field.refresh() && field.isVisibleToUser && field.ordinaryBodyField() && field.text?.toString() == text
+                field.refreshNow() && field.isVisibleToUser && field.ordinaryBodyField() && field.text?.toString() == text
             } } catch (_: ScreenChanged) { throw ManualAction(R.string.body_unverified) }
             if (matches) break
             kotlinx.coroutines.delay(90)

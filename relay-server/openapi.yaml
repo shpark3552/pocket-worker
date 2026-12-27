@@ -93,6 +93,35 @@ paths:
                       $ref: '#/components/schemas/Device'
         default:
           $ref: '#/components/responses/RelayError'
+  /v1/diag-log:
+    get:
+      operationId: getDiagLog
+      summary: 공기계의 최근 진단 로그 50건 조회 (소유자 인증 전용)
+      security:
+        - relayOAuth: [commands.read]
+      parameters:
+        - name: deviceId
+          in: query
+          required: false
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: 공기계가 마지막으로 보낸 진단 기록 (이벤트 이름·소요 시간·노드 수·사유 코드만, 개인정보 없음)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deviceId, entries]
+                properties:
+                  deviceId: { type: string, format: uuid }
+                  displayName: { type: string }
+                  updatedAt: { type: string, format: date-time, nullable: true }
+                  limit: { type: integer, minimum: 1, maximum: 50 }
+                  entries:
+                    type: array
+                    items: { type: object }
+        default:
+          $ref: '#/components/responses/RelayError'
   /v1/commands:
     post:
       operationId: createCommand

@@ -21,7 +21,8 @@ private data class TapAnchor(val role: String, val resource: String?, val label:
 private class TapGuard(
     val bounds: Rect, val role: String, val risk: ControlRisk, val path: String,
     val row: Rect? = null, val source: Rect = bounds, val container: Boolean = false,
-    val rewardPrompt: Boolean = false, val offerWarning: Boolean = false
+    val rewardPrompt: Boolean = false, val offerWarning: Boolean = false,
+    val label: String? = null, val draftCandidate: Boolean = false
 ) {
     val childButtons = mutableListOf<Rect>()
     fun inheritedAt(point: Point) = container || !source.contains(point.x, point.y) ||
@@ -62,13 +63,16 @@ internal class PointerLayout private constructor(
             val anonymous = mutableListOf<TapGuard>()
             val navigation = mutableListOf<Navigation>()
             val captions = mutableListOf<Pair<Rect, String>>()
+            // Every label this raw walk sees, so the draft-cleanup decision never depends on a
+            // truncated summary or on the observation summary node budget.
+            val rawLabels = ArrayList<String>()
             val window = capture.window
             fun isRow(bounds: Rect) = bounds.width() >= 32 && bounds.height() in 24..(window.height() / 4) &&
                 bounds.height() <= window.width() / 2 && window.contains(bounds)
             var visited = 0
             val composer = view.allowsPublishConfirmation()
             val confirm = view.confirmPrompts()
-            val draftDelete = view.draftDeleteScreen()
+            var draftDelete = false
             fun visit(node: AccessibilityNodeInfo, path: String, parentButton: Rect?, parentReward: Boolean, depth: Int, parentRow: Rect?): Boolean {
                 if (++visited > 2400 || depth > 52 || node.packageName?.toString() != view.pkg) return false
                 if (!node.isVisibleToUser) return true
@@ -86,8 +90,16 @@ internal class PointerLayout private constructor(
                 val role = node.className?.toString().orEmpty()
                 val resource = node.viewIdResourceName?.substringAfterLast('/')
                 val label = (node.contentDescription ?: node.text ?: node.hintText)?.toString()?.trim()?.takeIf(String::isNotEmpty)
+                if (rawLabels.size < 4000) {
+                    for (s in listOfNotNull(node.text, node.contentDescription, node.hintText)) {
+                        if (s.isNotBlank()) rawLabels.add(s.toString())
+                    }
+                    node.paneTitle?.let { if (it.isNotBlank()) rawLabels.add(it.toString()) }
+                }
                 if (!bounds.isEmpty && (interactive || resource != null || label != null || node.isScrollable)) {
                     anchors.add(TapAnchor(role, resource, label, bounds, interactive))
+                    val ownCaptions = listOfNotNull(node.contentDescription, node.text, node.hintText).map { it.toString().buttonCaption() }
+                    val draftCandidate = ownCaptions.any { isDraftDeleteLabel(it) }
                     if (!node.isInputField() && !node.isPassword) {
                         for (s in listOfNotNull(node.text, node.contentDescription, node.hintText)) {
                             if (s.isNotBlank()) captions.add(bounds to s.toString())
@@ -113,7 +125,14 @@ internal class PointerLayout private constructor(
                             listOfNotNull(name,node.text?.toString(),node.hintText?.toString()).any(::canCheckRewardPrompt)
                         val offer = risk == ControlRisk.PROTECTED && !node.isPassword && !node.isInputField() &&
                             !protectedResource(resource.orEmpty()) && offerWarning(name.orEmpty())
-                        blocked.add(TapGuard(area,role,risk,path,row,bounds,!interactive && node.childCount > 0,rewardPrompt,offer))
+                        // A non-interactive container with no clickable ancestor only lays out its
+                        // children; its own aggregated description (for example a WebView page
+                        // listing the whole NAVER Npay menu) must not block the whole area. Every real
+                        // button inside still carries its own guard from its own label.
+                        val clickAction = AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK in node.actionList
+                        val guarded = guardedTapRisk(risk, interactive || clickAction, node.childCount, parentButton != null)
+                        if (guarded != null) blocked.add(TapGuard(area,role,guarded,path,row,bounds,!interactive && node.childCount > 0,rewardPrompt,offer,
+                            label = (label ?: name)?.take(40), draftCandidate = draftCandidate))
                     } else if (startsButton && !ordinary && !reward && label == null && !node.isInputField() && !node.isCheckable &&
                         isRow(bounds) && bounds.width() >= window.width() / 5 && bounds.width() >= bounds.height() &&
                         view.clickControl(path) == null) {
@@ -128,6 +147,11 @@ internal class PointerLayout private constructor(
                 return true
             }
             if (root.windowId != view.window || !visit(root, "r", null, false, 0, null)) return null
+            // The draft-cleanup allowance is decided again from the raw labels this walk saw plus the
+            // labels of the whole observation (all windows of the app), not from the summary.
+            val evidence = draftDeleteEvidence(view.pkg, view.rawTexts + rawLabels)
+            draftDelete = evidence.allowed
+            if (draftDelete) blocked.removeAll { it.draftCandidate }
             val benefits = view.panes.any(::isBenefitSurface) || captions.any { isBenefitSurface(it.second) }
             if (benefits) {
                 for (target in anonymous) {
@@ -193,9 +217,13 @@ internal class PointerLayout private constructor(
         }.maxByOrNull { it.risk }
     }
 
-    private fun blockedAt(guard: TapGuard, point: Point, live: Boolean, ocr: Boolean = false) =
-        PointerBlocked(guard.risk, guard.role, guard.bounds, live, ocr, stopOnLive =
+    private fun blockedAt(guard: TapGuard, point: Point, live: Boolean, ocr: Boolean = false): PointerBlocked {
+        dev.pocketworker.agent.core.diag.DiagLog.record("pointer_blocked", "risk" to guard.risk.name,
+            "src" to guard.role.substringAfterLast('.'), "bounds" to guard.bounds.toShortString(), "live" to live,
+            "label" to (guard.label ?: ""), "layoutOnly" to guard.container)
+        return PointerBlocked(guard.risk, guard.role, guard.bounds, live, ocr, stopOnLive =
             transaction || !guard.inheritedAt(point) && !(benefits && guard.offerWarning))
+    }
 
     private fun closeIcon(row: RewardRow, guard: TapGuard, point: Point) =
         !transaction && (guard.risk == ControlRisk.AMOUNT ||

@@ -1,6 +1,7 @@
 package dev.pocketworker.agent.core.accessibility
 
 import dev.pocketworker.agent.R
+import dev.pocketworker.agent.core.diag.DiagLog
 import dev.pocketworker.agent.tr
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
@@ -51,7 +52,15 @@ data class Observation(val id: String, val pkg: String, val window: Int, val bod
                        val auxiliaryWindows: Set<Int> = emptySet(), val windowOrder: Map<String, Int> = emptyMap(),
                        // Node paths that sit inside a WebView subtree. A click on web content is sent as a
                        // touch at the same spot instead of ACTION_CLICK, which can wait on the page load.
-                       val webPaths: Set<String> = emptySet()) {
+                       val webPaths: Set<String> = emptySet(),
+                       // Every label of the raw tree walked for this observation (not cut by the summary
+                       // node budget and including other windows of the app). Used by checks that must
+                       // not depend on a truncated summary, such as the draft-cleanup allowance.
+                       val rawTexts: List<String> = emptyList(),
+                       val visitedCount: Int = 0,
+                       // True when the walk stopped at its time budget (or the hard limit): the screen is
+                       // only a partial snapshot.
+                       val timedOut: Boolean = false) {
     internal val bodyAnchor by lazy { findBodyAnchor() }
     internal var previousCursorBody: CursorBody? = null
     internal val cursorBody by lazy { findCursorBody() }
@@ -103,13 +112,18 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
     }
     internal val workerDisplay by lazy { WorkerDisplay(this) }
     private val store by lazy { dev.pocketworker.agent.core.SecureStore(this) }
+    // Guards only the small live-state updates of observe(); the walking itself is not locked.
+    private val observeLock = Any()
+    @Volatile private var lastObservedPkg: String = ""
+    @Volatile private var lastObservedWindow: Int = -1
+    @Volatile private var lastObservedScreen: Rect? = null
     override suspend fun prepareDisplay(commandId: String, deadline: Long) = workerDisplay.prepare(commandId,deadline)
     @Volatile private var targets: Map<String, String> = emptyMap()
     private var phoneScope = false
     private var phoneOperator = false
     private var scopedCommand: String? = null
-    private var lastCursorBody: CursorBody? = null
-    private var rememberedCursorBody: CursorBody? = null
+    @Volatile private var lastCursorBody: CursorBody? = null
+    @Volatile private var rememberedCursorBody: CursorBody? = null
     @Volatile private var observedTarget: Pair<String,String>? = null
     private var previousApp: String? = null
     private var previousAt = 0L
@@ -148,10 +162,15 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
         if (Build.VERSION.SDK_INT < 33 || composingIme == enable) return
         val info = serviceInfo ?: return
         val flag = AccessibilityServiceInfo.FLAG_INPUT_METHOD_EDITOR
-        serviceInfo = info.apply { flags = if (enable) flags or flag else flags and flag.inv() }
-        composingIme = enable
+        val next = info.apply { flags = if (enable) flags or flag else flags and flag.inv() }
+        if (AccessibilityIpc.orNull("set_service_info", 1_500L) { serviceInfo = next; true } == true) composingIme = enable
     }
-    override fun onServiceConnected() { restoreSoftKeyboardMode(); restrictTo(emptyMap()); current = this }
+    override fun onServiceConnected() {
+        restoreSoftKeyboardMode(); restrictTo(emptyMap()); current = this
+        DiagLog.init(this)
+        AccessibilityIpc.onTimeout = { label, ms -> DiagLog.record("ipc_timeout", "label" to label, "ms" to ms) }
+        DiagLog.record("a11y_connected", "version" to dev.pocketworker.agent.BuildConfig.VERSION_NAME)
+    }
     // Only undo our own temporary HIDDEN mode; never change any other keyboard show mode.
     private fun restoreSoftKeyboardMode() {
         val controller = softKeyboardController ?: return
@@ -168,7 +187,7 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
             return
         }
         targets = apps
-        serviceInfo = info.apply { packageNames = apps.keys.ifEmpty { setOf(packageName) }.toTypedArray() }
+        applyServiceInfo(info.apply { packageNames = apps.keys.ifEmpty { setOf(packageName) }.toTypedArray() })
     }
     override suspend fun selectApps(commandId: String, ownerText: String, continuation: Boolean) = withContext(Dispatchers.Main.immediate) {
         if (serviceInfo == null) throw ManualAction(R.string.enable_service)
@@ -257,132 +276,301 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
         while (SystemClock.elapsedRealtime() - lastEvent < 200 && SystemClock.elapsedRealtime() - start < 1800) delay(100)
     }
 
-    internal fun safePreviewWindow(root: AccessibilityNodeInfo, pkg: String): Boolean {
-        var remaining=2400
+    internal fun safePreviewWindow(root: AccessibilityNodeInfo, pkg: String, budget: ObserveBudget? = null): Boolean {
+        var remaining = 2400
         fun check(node: AccessibilityNodeInfo, depth: Int): Boolean {
-            if (--remaining<0 || depth>52 || node.packageName?.toString()!=pkg) return false
+            if (--remaining < 0 || depth > 52 || node.packageName?.toString() != pkg) return false
+            if (budget != null && budget.expired()) return false
             if (!node.isVisibleToUser) return true
-            val text=listOfNotNull(node.text,node.contentDescription,node.hintText,node.viewIdResourceName,node.paneTitle).joinToString(" ")
+            val text = listOfNotNull(node.text, node.contentDescription, node.hintText, node.viewIdResourceName, node.paneTitle).joinToString(" ")
             if (node.isPassword || protectedText.containsMatchIn(text) || privateControls.containsMatchIn(text) || hasProtectedEditorContext(text)) return false
-            return (0 until node.childCount).all { i -> node.getChild(i)?.let { check(it,depth+1) }==true }
+            return (0 until node.childCount).all { i -> node.getChild(i)?.let { check(it, depth + 1) } == true }
         }
-        return check(root,0)
+        return check(root, 0)
     }
 
-    @Synchronized override fun observe(): Observation {
-        unlocked()
-        if (Build.VERSION.SDK_INT >= 33) clearCache()
-        val previousBody = lastCursorBody ?: rememberedCursorBody
-        lastCursorBody = null
-        val root = rootInActiveWindow
-        val pkg = root?.packageName?.toString().orEmpty()
-        val observationId = UUID.randomUUID().toString()
-        val apps = targets
-        if (root!=null) observedTarget = scopedCommand?.takeIf { pkg in apps }?.let { it to pkg }
-        val body = JSONObject().put("observationId", observationId).put("allowedApps", JSONObject(apps))
-        if (pkg !in apps || root == null) {
-            enableComposerIme(false)
-            body.put("screen", "APP_SELECTION").put("allowedActions", JSONArray(listOf("LAUNCH_APP", "ASK_USER", "DONE")))
-            return Observation(observationId, "", -1, body, "APP_SELECTION", emptyMap())
+    // ---- Ring buffers / helpers for hard-timeout accessibility IPC --------------------------------
+
+    internal fun rootNow(timeoutMs: Long = ROOT_TIMEOUT_MS): AccessibilityNodeInfo? =
+        AccessibilityIpc.orNull("rootInActiveWindow", timeoutMs) { rootInActiveWindow }
+
+    internal fun currentWindows(timeoutMs: Long = WINDOWS_TIMEOUT_MS): List<AccessibilityWindowInfo> =
+        AccessibilityIpc.orNull("windows", timeoutMs) { windows } ?: emptyList()
+
+    internal fun globalNow(action: Int, timeoutMs: Long = GLOBAL_ACTION_TIMEOUT_MS): Boolean? =
+        AccessibilityIpc.orNull("global_action", timeoutMs) { performGlobalAction(action) }
+
+    internal fun windowRootNow(window: AccessibilityWindowInfo, timeoutMs: Long = ROOT_TIMEOUT_MS): AccessibilityNodeInfo? =
+        AccessibilityIpc.orNull("window_root", timeoutMs) { window.root }
+
+    private class ObserveState {
+        val items = ArrayList<JSONObject>()
+        val byId = LinkedHashMap<String, AccessibilityNodeInfo>()
+        val rows = LinkedHashMap<String, String>()
+        val order = LinkedHashMap<String, Int>()
+        val webPaths = LinkedHashSet<String>()
+        val panes = ArrayList<String>()
+        val rawTexts = ArrayList<String>()
+        val windowOrder = LinkedHashMap<String, Int>()
+        val auxiliaryWindows = LinkedHashSet<Int>()
+        var visited = 0; var counted = 0; var chars = 0
+        var truncated = false; var timedOut = false
+    }
+
+    private class PartialObservation(
+        val observationId: String, val pkg: String, val window: Int, val screen: Rect, val panes: List<String>,
+        val items: List<JSONObject>, val byId: Map<String, AccessibilityNodeInfo>, val rows: Map<String, String>,
+        val order: Map<String, Int>, val webPaths: Set<String>, val windowOrder: Map<String, Int>,
+        val auxiliaryWindows: Set<Int>, val rawTexts: List<String>, val visited: Int, val truncated: Boolean,
+        val timedOut: Boolean, val web: Boolean, val directPhone: Boolean, val apps: Map<String, String>
+    )
+
+    private inner class TreeWalk(
+        private val pkg: String, private val directPhone: Boolean, private val budget: ObserveBudget,
+        private val state: ObserveState, private val publish: () -> Unit
+    ) {
+        private var limitVisited = 0; private var limitNodes = 0; private var limitChars = 0; private var limitRaw = 0
+
+        fun run(root: AccessibilityNodeInfo, prefix: String, visitedLimit: Int, nodeLimit: Int, charLimit: Int, rawLimit: Int) {
+            limitVisited = visitedLimit; limitNodes = nodeLimit; limitChars = charLimit; limitRaw = rawLimit
+            walk(root, prefix, 0, null, false)
         }
-        val byId = linkedMapOf<String, AccessibilityNodeInfo>()
-        val nodes = JSONArray()
-        val rows = mutableMapOf<String, String>()
-        val order = mutableMapOf<String,Int>()
-        val webPaths = mutableSetOf<String>()
-        val panes = mutableListOf(root.className?.toString().orEmpty())
-        val screen = Rect().also(root::getBoundsInScreen)
-        val directPhone = phoneScope && phoneOperator
-        val maxVisited = if (directPhone) 900 else 400
-        val maxNodes = if (directPhone) 240 else 100
-        val maxChars = if (directPhone) 24_000 else 7500
-        class Walk(val maxVisited: Int, val maxNodes: Int, val maxChars: Int) {
-            var visited = 0; var counted = 0; var chars = 0; var truncated = false
-        }
-        fun walk(n: AccessibilityNodeInfo, path: String, depth: Int, itemRoot: String?, budget: Walk, insideWeb: Boolean = false) {
-            if (++budget.visited > budget.maxVisited || budget.counted >= budget.maxNodes || budget.chars >= budget.maxChars || depth > 25) { budget.truncated = true; return }
-            if (Build.VERSION.SDK_INT < 33 && !n.refresh()) { budget.truncated = true; return }
+
+        private fun walk(n: AccessibilityNodeInfo, path: String, depth: Int, itemRoot: String?, insideWeb: Boolean) {
+            publish()
+            if (state.visited >= limitVisited || depth > 25) { state.truncated = true; return }
+            state.visited++
+            if (budget.expired()) { state.truncated = true; state.timedOut = true; return }
+            if (Build.VERSION.SDK_INT < 33 && !n.refreshNow()) { state.truncated = true; return }
             if (!n.isVisibleToUser) return
             val className = n.className?.toString().orEmpty()
             val web = insideWeb || className == "android.webkit.WebView" || className.endsWith(".WebView")
-            if (web) webPaths.add(path)
-            if (n.drawingOrder>0) order[path]=n.drawingOrder
+            if (web) { budget.enterWeb(); state.webPaths.add(path) }
+            if (n.drawingOrder > 0) state.order[path] = n.drawingOrder
             val row = if (n.collectionItemInfo != null) path else itemRoot
-            n.paneTitle?.let { panes.add(it.toString()) }
+            n.paneTitle?.let { state.panes.add(it.toString()) }
             val label = n.text?.toString().orEmpty().take(180)
             val desc = n.contentDescription?.toString().orEmpty().take(120)
             val rid = n.viewIdResourceName.orEmpty().takeLast(96)
-            val metadata = listOf(label, desc, rid, n.hintText?.toString().orEmpty(), n.paneTitle?.toString().orEmpty()).joinToString(" ")
+            val hint = n.hintText?.toString().orEmpty().take(120)
+            val metadata = listOf(label, desc, rid, hint, n.paneTitle?.toString().orEmpty()).joinToString(" ")
             if (n.isPassword || protectedText.containsMatchIn(metadata) || (phoneScope && privateControls.containsMatchIn(metadata))) {
                 enableComposerIme(false)
                 throw ManualAction(R.string.sensitive_screen)
             }
-            val rect = Rect().also(n::getBoundsInScreen)
-            val input = n.isInputField()
-            if (!rect.isEmpty && (label.isNotBlank() || desc.isNotBlank() || n.isClickable || input || n.isScrollable ||
-                    directPhone && (n.isEditorSurface() || n.isPlaybackSurface() || rid.isNotEmpty() && n.isFocusable))) {
-                val item = JSONObject().put("id", path).put("bounds", JSONArray(listOf(rect.left, rect.top, rect.right, rect.bottom)))
-                if (label.isNotBlank()) item.put("text", label)
-                if (desc.isNotBlank()) item.put("description", desc)
-                if (rid.isNotBlank()) item.put("resourceId", rid)
-                item.put("clickable", n.isClickable)
-                if (input) item.put("editable", true)
-                if (n.isScrollable) item.put("scrollable", true)
-                nodes.put(item)
-                byId[path] = n
-                if (row != null) rows[path] = row
-                budget.counted++
-                budget.chars += label.length + desc.length + rid.length
+            // Every label of the raw tree is kept (up to rawLimit) separate from the summary budget, so
+            // a check like the draft-cleanup allowance never depends on a cut-off summary.
+            if (state.rawTexts.size < limitRaw) {
+                if (label.isNotBlank()) state.rawTexts.add(label)
+                if (desc.isNotBlank() && desc != label) state.rawTexts.add(desc)
+                if (hint.isNotBlank() && hint != label && hint != desc) state.rawTexts.add(hint)
             }
-            val collection = n.collectionInfo != null || n.className?.toString()?.substringAfterLast('.') in setOf("RecyclerView", "ListView", "GridView")
+            val summaryFull = state.counted >= limitNodes || state.chars >= limitChars
+            if (summaryFull) state.truncated = true
+            else {
+                val rect = Rect().also(n::getBoundsInScreen)
+                val input = n.isInputField()
+                if (!rect.isEmpty && (label.isNotBlank() || desc.isNotBlank() || n.isClickable || input || n.isScrollable ||
+                        directPhone && (n.isEditorSurface() || n.isPlaybackSurface() || rid.isNotEmpty() && n.isFocusable))) {
+                    val item = JSONObject().put("id", path).put("bounds", JSONArray(listOf(rect.left, rect.top, rect.right, rect.bottom)))
+                    if (label.isNotBlank()) item.put("text", label)
+                    if (desc.isNotBlank()) item.put("description", desc)
+                    if (rid.isNotBlank()) item.put("resourceId", rid)
+                    item.put("clickable", n.isClickable)
+                    if (input) item.put("editable", true)
+                    if (n.isScrollable) item.put("scrollable", true)
+                    state.items.add(item)
+                    state.byId[path] = n
+                    if (row != null) state.rows[path] = row
+                    state.counted++
+                    state.chars += label.length + desc.length + rid.length
+                }
+            }
+            val collection = n.collectionInfo != null || className.substringAfterLast('.') in setOf("RecyclerView", "ListView", "GridView")
             for (i in 0 until n.childCount) {
-                if (budget.visited >= budget.maxVisited || budget.counted >= budget.maxNodes || budget.chars >= budget.maxChars) { budget.truncated = true; break }
+                if (state.visited >= limitVisited || (summaryFull && state.rawTexts.size >= limitRaw) || depth >= 25) { state.truncated = true; break }
+                if (budget.expired()) { state.truncated = true; state.timedOut = true; break }
                 val childPath = "$path.$i"
-                n.getChild(i)?.let { walk(it, childPath, depth + 1, if (collection) childPath else row, budget, web) }
+                n.getChild(i)?.let { walk(it, childPath, depth + 1, if (collection) childPath else row, web) }
             }
         }
-        val mainWalk = Walk(maxVisited, maxNodes, maxChars)
-        walk(root, "r", 0, null, mainWalk)
-        val windowOrder = mutableMapOf("r" to (runCatching { windows }.getOrNull()?.firstOrNull { it.id == root.windowId }?.layer ?: 0))
-        val auxiliaryWindows = mutableSetOf<Int>()
+    }
+
+    /**
+     * Reads the active screen. The whole walk runs on the accessibility IPC pool with a hard limit
+     * ([OBSERVE_HARD_TIMEOUT_MS]) instead of the main thread, and the walk itself stops at
+     * [OBSERVE_WALK_BUDGET_MS] (or [OBSERVE_WEB_BUDGET_MS] once a WebView is reached). When the limit
+     * is hit the partial snapshot collected so far is returned with truncated/timedOut set, so a busy
+     * WebView page can never hold the loop.
+     */
+    override fun observe(): Observation {
+        val started = SystemClock.elapsedRealtime()
+        val previousBody = lastCursorBody ?: rememberedCursorBody
+        lastCursorBody = null
+        val observationId = UUID.randomUUID().toString()
+        val apps = targets
+        val directPhone = phoneScope && phoneOperator
+        val published = java.util.concurrent.atomic.AtomicReference<PartialObservation?>(null)
+        var completed: Observation? = null
+        var hardTimeout = false
+        var failure: Throwable? = null
+        try {
+            completed = AccessibilityIpc.call("observe", OBSERVE_HARD_TIMEOUT_MS) {
+                observeWalk(observationId, previousBody, apps, directPhone) { snapshot -> published.set(snapshot) }
+            }
+        } catch (e: AccessibilityIpc.HardTimeout) {
+            hardTimeout = true
+        } catch (e: ManualAction) {
+            failure = e
+        } catch (e: RuntimeException) {
+            failure = e
+        }
+        if (failure != null) {
+            DiagLog.record("observe_error", "exc" to failure.javaClass.simpleName, "msg" to (failure.message ?: ""),
+                "ms" to (SystemClock.elapsedRealtime() - started))
+            throw failure
+        }
+        val elapsed = SystemClock.elapsedRealtime() - started
+        val result = completed ?: run {
+            val snap = published.get()
+            if (snap != null) observationFromPartial(snap, directPhone, previousBody)
+            else minimalObservation(observationId, directPhone)
+        }
+        DiagLog.record("observe", "ms" to elapsed, "nodes" to result.nodes.size, "truncated" to result.body.optBoolean("truncated"),
+            "timedOut" to (hardTimeout || result.timedOut), "visited" to result.visitedCount, "web" to result.webPaths.isNotEmpty(),
+            "hard" to hardTimeout, "pkg" to result.pkg)
+        if (result.pkg == BLOG_APP_PACKAGE) {
+            val evidence = result.draftDeleteEvidence()
+            DiagLog.record("draft_delete", "allowed" to evidence.allowed, "draftReason" to evidence.reason, "texts" to evidence.texts,
+                "listCue" to evidence.cue, "primary" to evidence.primary, "prompt" to evidence.prompt, "payment" to evidence.payment)
+        }
+        return result
+    }
+
+    private fun finishObservation(observed: Observation, pkg: String, window: Int, previousBody: CursorBody?, directPhone: Boolean): Observation {
+        if (directPhone && pkg.isNotEmpty()) {
+            synchronized(observeLock) {
+                observed.previousCursorBody = previousBody?.takeIf { it.title.windowId == window && it.title.packageName?.toString() == pkg }
+                val cursor = runCatching { observed.cursorBody }.getOrNull()
+                lastCursorBody = cursor
+                if (cursor != null) rememberedCursorBody = cursor
+            }
+            enableComposerIme(activeBodyWindow == (pkg to window) || lastCursorBody != null || observed.bodyAnchor != null || observed.focusedEditor?.isInputField() == true)
+        }
+        return observed
+    }
+
+    private fun observeWalk(
+        observationId: String, previousBody: CursorBody?, apps: Map<String, String>, directPhone: Boolean,
+        publish: (PartialObservation) -> Unit
+    ): Observation {
+        unlocked()
+        if (Build.VERSION.SDK_INT >= 33) clearCache()
+        val root = rootInActiveWindow
+        val pkg = root?.packageName?.toString().orEmpty()
+        if (root != null) observedTarget = scopedCommand?.takeIf { pkg in apps }?.let { it to pkg }
+        if (pkg !in apps || root == null) {
+            enableComposerIme(false)
+            val body = JSONObject().put("observationId", observationId).put("allowedApps", JSONObject(apps))
+                .put("screen", "APP_SELECTION").put("allowedActions", JSONArray(listOf("LAUNCH_APP", "ASK_USER", "DONE")))
+            return Observation(observationId, "", -1, body, "APP_SELECTION", emptyMap())
+        }
+        val budget = ObserveBudget()
+        val state = ObserveState()
+        state.panes.add(root.className?.toString().orEmpty())
+        val screen = Rect().also(root::getBoundsInScreen)
+        val maxVisited = if (directPhone) 2400 else 400
+        val maxNodes = if (directPhone) 320 else 100
+        val maxChars = if (directPhone) 32_000 else 7500
+        val rawLimit = if (directPhone) 1500 else 0
+        var lastPublish = 0L
+        fun snapshot() = PartialObservation(
+            observationId, pkg, root.windowId, Rect(screen), ArrayList(state.panes), ArrayList(state.items),
+            LinkedHashMap(state.byId), LinkedHashMap(state.rows), LinkedHashMap(state.order), LinkedHashSet(state.webPaths),
+            LinkedHashMap(state.windowOrder), LinkedHashSet(state.auxiliaryWindows), ArrayList(state.rawTexts),
+            state.visited, state.truncated, state.timedOut, budget.webSeen, directPhone, apps)
+        fun publishNow() {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastPublish < 120) return
+            lastPublish = now
+            runCatching { publish(snapshot()) }
+        }
+        TreeWalk(pkg, directPhone, budget, state, ::publishNow).run(root, "r", maxVisited, maxNodes, maxChars, rawLimit)
+        val allWindows = AccessibilityIpc.orNull("windows", WINDOWS_TIMEOUT_MS) { windows }.orEmpty()
+        state.windowOrder["r"] = allWindows.firstOrNull { it.id == root.windowId }?.layer ?: 0
         var auxiliarySafe = true
-        if (directPhone) {
+        if (directPhone && !state.timedOut) {
             // The active window is not the whole screen. A popup menu or a floating editor toolbar
             // (for example the photo '대표' button or the text style menu) can live in another
             // window of the same app. Walk those windows too, with a small budget of their own so a
             // long post body that truncates the main window cannot hide them.
-            val extras = runCatching { windows }.getOrNull().orEmpty()
-                .filter { it.id != root.windowId && it.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
-                    !Rect().also(it::getBoundsInScreen).isEmpty }
-                .sortedBy { it.layer }
-            val extraWalk = Walk(400, 120, 8_000)
+            val extras = allWindows.filter { it.id != root.windowId && it.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                !Rect().also(it::getBoundsInScreen).isEmpty }.sortedBy { it.layer }
             var index = 0
             for (window in extras) {
-                val extraRoot = window.root ?: continue
+                if (budget.expired()) { state.timedOut = true; state.truncated = true; break }
+                val extraRoot = windowRootNow(window) ?: continue
                 if (extraRoot.packageName?.toString() != pkg) continue
                 index++
                 val prefix = "r~$index"
-                if (auxiliarySafe && !safePreviewWindow(extraRoot, pkg)) auxiliarySafe = false
-                walk(extraRoot, prefix, 0, null, extraWalk)
-                auxiliaryWindows.add(window.id)
-                windowOrder[prefix] = window.layer
+                if (auxiliarySafe && !safePreviewWindow(extraRoot, pkg, budget)) auxiliarySafe = false
+                val beforeVisited = state.visited
+                TreeWalk(pkg, directPhone, budget, state, ::publishNow).run(extraRoot, prefix,
+                    beforeVisited + 400, state.counted + 120, state.chars + 8_000, state.rawTexts.size + 400)
+                state.auxiliaryWindows.add(window.id)
+                state.windowOrder[prefix] = window.layer
             }
-            if (extraWalk.truncated) mainWalk.truncated = true
         }
-        val truncated = mainWalk.truncated
-        body.put("package", pkg).put("window", root.windowId).put("nodes", nodes).put("truncated", truncated)
+        val truncated = state.truncated
+        val nodes = JSONArray()
+        for (item in state.items) nodes.put(item)
+        val body = JSONObject().put("observationId", observationId).put("allowedApps", JSONObject(apps))
+            .put("package", pkg).put("window", root.windowId).put("nodes", nodes).put("truncated", truncated)
             .put("screenBounds", JSONArray(listOf(screen.left, screen.top, screen.right, screen.bottom)))
-        if (directPhone && truncated && Build.VERSION.SDK_INT>=33 && auxiliarySafe && safePreviewWindow(root,pkg)) body.put("previewChecked",true)
-        val fingerprint = hash(pkg + "|" + root.windowId + "|" + screen.flattenToString() + "|" + panes + "|" + nodes + "|" + order + "|" + windowOrder + "|" + auxiliaryWindows.sorted())
-        return Observation(observationId, pkg, root.windowId, body, fingerprint, byId, rows, panes, order, directPhone,
-            ownerConfirmation = !directPhone || store.ownerConfirmation, auxiliaryWindows = auxiliaryWindows, windowOrder = windowOrder, webPaths = webPaths).also { observed ->
-            if (directPhone) {
-                observed.previousCursorBody = previousBody?.takeIf { it.title.windowId == root.windowId && it.title.packageName?.toString() == pkg }
-                lastCursorBody = observed.cursorBody
-                if (lastCursorBody != null) rememberedCursorBody = lastCursorBody
-                enableComposerIme(activeBodyWindow == (pkg to root.windowId) || lastCursorBody != null || observed.bodyAnchor != null || observed.focusedEditor?.isInputField()==true)
-            }
-        }
+        if (state.timedOut) body.put("timedOut", true)
+        if (directPhone && truncated && !state.timedOut && Build.VERSION.SDK_INT >= 33 && auxiliarySafe &&
+            safePreviewWindow(root, pkg, budget)) body.put("previewChecked", true)
+        val fingerprint = hash(pkg + "|" + root.windowId + "|" + screen.flattenToString() + "|" + state.panes + "|" + nodes + "|" + state.order + "|" + state.windowOrder + "|" + state.auxiliaryWindows.sorted())
+        lastObservedPkg = pkg
+        lastObservedWindow = root.windowId
+        lastObservedScreen = Rect(screen)
+        val observed = Observation(observationId, pkg, root.windowId, body, fingerprint, state.byId, state.rows, state.panes, state.order, directPhone,
+            ownerConfirmation = !directPhone || store.ownerConfirmation, auxiliaryWindows = state.auxiliaryWindows,
+            windowOrder = state.windowOrder, webPaths = state.webPaths, rawTexts = state.rawTexts,
+            visitedCount = state.visited, timedOut = state.timedOut)
+        return finishObservation(observed, pkg, root.windowId, previousBody, directPhone)
+    }
+
+    private fun observationFromPartial(snap: PartialObservation, directPhone: Boolean, previousBody: CursorBody?): Observation {
+        val nodes = JSONArray()
+        for (item in snap.items) nodes.put(item)
+        val body = JSONObject().put("observationId", snap.observationId).put("allowedApps", JSONObject(snap.apps))
+            .put("package", snap.pkg).put("window", snap.window).put("nodes", nodes).put("truncated", true)
+            .put("screenBounds", JSONArray(listOf(snap.screen.left, snap.screen.top, snap.screen.right, snap.screen.bottom)))
+            .put("timedOut", true)
+        val fingerprint = hash("partial|" + snap.pkg + "|" + snap.window + "|" + snap.screen.flattenToString() + "|" + snap.panes + "|" + nodes + "|" + snap.order + "|" + snap.windowOrder + "|" + snap.auxiliaryWindows.sorted())
+        val observed = Observation(snap.observationId, snap.pkg, snap.window, body, fingerprint, snap.byId, snap.rows, snap.panes, snap.order, directPhone,
+            ownerConfirmation = !directPhone || store.ownerConfirmation, auxiliaryWindows = snap.auxiliaryWindows,
+            windowOrder = snap.windowOrder, webPaths = snap.webPaths, rawTexts = snap.rawTexts,
+            visitedCount = snap.visited, timedOut = true)
+        lastObservedPkg = snap.pkg
+        lastObservedWindow = snap.window
+        lastObservedScreen = Rect(snap.screen)
+        return finishObservation(observed, snap.pkg, snap.window, previousBody, directPhone)
+    }
+
+    private fun minimalObservation(observationId: String, directPhone: Boolean): Observation {
+        val lastPkg = lastObservedPkg.takeIf { it in targets }.orEmpty()
+        val lastWindow = if (lastPkg.isEmpty()) -1 else lastObservedWindow
+        val screen = lastObservedScreen ?: Rect()
+        val body = JSONObject().put("observationId", observationId).put("allowedApps", JSONObject(targets)).put("truncated", true)
+            .put("timedOut", true).put("nodes", JSONArray())
+            .put("screenBounds", JSONArray(listOf(screen.left, screen.top, screen.right, screen.bottom)))
+        if (lastPkg.isNotEmpty()) body.put("package", lastPkg).put("window", lastWindow)
+        val observed = Observation(observationId, lastPkg, lastWindow, body, "TIMEOUT|" + observationId,
+            emptyMap(), emptyMap(), emptyList(), emptyMap(), directPhone,
+            ownerConfirmation = !directPhone || store.ownerConfirmation, timedOut = true)
+        return finishObservation(observed, lastPkg, lastWindow, null, directPhone)
     }
 
     fun target(action: JSONObject, o: Observation): AccessibilityNodeInfo? {
@@ -488,7 +676,7 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
     }
 
     private fun foregroundPackage(): String? {
-        val root = rootInActiveWindow ?: return null
+        val root = rootNow() ?: return null
         return try { root.packageName?.toString() } finally { if (Build.VERSION.SDK_INT < 33) root.recycle() }
     }
 
@@ -551,14 +739,14 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
             return@withContext
         }
         fun changed(reason: String = "Active window or target changed"): Nothing = if (approval == null) throw ScreenChanged(reason) else throw StaleApproval()
-        val active = rootInActiveWindow ?: changed()
+        val active = rootNow() ?: changed()
         if (currentView.pkg !in targets || active.windowId != currentView.window || active.packageName?.toString() != currentView.pkg) changed()
         previousApp = currentView.pkg
         previousAt = SystemClock.elapsedRealtime()
         fun liveTarget(view: Observation, id: String): AccessibilityNodeInfo {
             val node = view.nodes[id] ?: changed()
             val expected = node.identity()
-            if (!node.refresh() || !node.isVisibleToUser || !node.isEnabled) changed("Target unavailable")
+            if (!node.refreshNow() || !node.isVisibleToUser || !node.isEnabled) changed("Target unavailable")
             val targetWindow = node.windowId
             if ((targetWindow != view.window && targetWindow !in view.auxiliaryWindows) || node.packageName?.toString() != view.pkg || node.identity() != expected) changed("Target identity changed")
             val area = if (type=="TYPE") view.bodyAnchor?.takeIf { it.id==id }?.area ?: node.screenBounds() else node.screenBounds()
@@ -571,7 +759,8 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
                 check(phoneScope)
                 observedTarget = null
                 val homes = homePackages()
-                check(performGlobalAction(GLOBAL_ACTION_HOME))
+                val homeOk = globalNow(GLOBAL_ACTION_HOME) ?: throw ManualAction(R.string.action_timed_out)
+                check(homeOk)
                 val reached = kotlinx.coroutines.withTimeoutOrNull(5000) {
                     while (true) {
                         unlocked()
@@ -583,7 +772,10 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
                 }
                 if (reached != true) throw ScreenChanged("Home screen not confirmed")
             }
-            "BACK" -> check(performGlobalAction(GLOBAL_ACTION_BACK))
+            "BACK" -> {
+                val backOk = globalNow(GLOBAL_ACTION_BACK) ?: throw ManualAction(R.string.action_timed_out)
+                check(backOk)
+            }
             "CLICK" -> {
                 val expected = buttonLabel(live, currentView) ?: changed()
                 fun checkedControl(): Pair<Observation, ClickControl> {
@@ -704,15 +896,15 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
                     }
                     catch (changed: ScreenChanged) { if (!bindBodyField()) throw changed }
                 }
-                if (!n.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT,args)) {
+                if (!n.performActionNow(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
                     useBody(verifyOnly=false)
                     return@withContext
                 }
                 val limit = SystemClock.elapsedRealtime() + 2200
                 do {
-                    val root=rootInActiveWindow
+                    val root = rootNow()
                     if (root!=null && (root.windowId!=o.window || root.packageName?.toString()!=o.pkg)) throw ManualAction(R.string.text_unconfirmed)
-                    if (root!=null && n.refresh() && !n.isPassword && n.text?.toString()==expected) return@withContext
+                    if (root!=null && n.refreshNow() && !n.isPassword && n.text?.toString()==expected) return@withContext
                     delay(100)
                 } while (SystemClock.elapsedRealtime()<limit)
                 try { useBody(verifyOnly=true) }
@@ -722,7 +914,7 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
             "SCROLL" -> {
                 val id = currentView.primaryScrollId()
                 val container = id?.let { currentView.nodes.getValue(it) }
-                if (container != null && (!container.refresh() || !container.isVisibleToUser || !container.isEnabled ||
+                if (container != null && (!container.refreshNow() || !container.isVisibleToUser || !container.isEnabled ||
                         !container.isScrollable || !currentView.clearCenter(id))) changed()
                 val r = container?.screenBounds() ?: active.screenBounds()
                 if (visiblePoint(currentView.window, r) == null) changed()
@@ -733,7 +925,7 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
                     "UP" -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP
                     else -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN
                 }
-                if (container != null && native in container.actionList && container.performAction(native.id)) return@withContext
+                if (container != null && native in container.actionList && container.performActionNow(native.id)) return@withContext
                 val x = r.exactCenterX(); val y = r.exactCenterY()
                 val dx = when (d) { "LEFT" -> r.width() * .23f; "RIGHT" -> -r.width() * .23f; else -> 0f }
                 val dy = when (d) { "UP" -> r.height() * .23f; "DOWN" -> -r.height() * .23f; else -> 0f }
@@ -797,27 +989,27 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
     // restored right after the keyboard hides so the next typing action can open it again.
     internal suspend fun hideSoftKeyboardAfterBody() {
         val controller = softKeyboardController ?: return
-        if (windows.none { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }) return
+        if (currentWindows().none { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }) return
         val previous = controller.showMode
         if (previous == AccessibilityService.SHOW_MODE_HIDDEN) {
             // A previous attempt stopped before restoring: put the normal mode back so typing can open the keyboard.
-            runCatching { controller.setShowMode(AccessibilityService.SHOW_MODE_AUTO) }
+            runCatching { AccessibilityIpc.orNull("ime_show_mode", 1_500L) { controller.setShowMode(AccessibilityService.SHOW_MODE_AUTO) } }
             return
         }
-        val hidden = runCatching { controller.setShowMode(AccessibilityService.SHOW_MODE_HIDDEN) }.getOrDefault(false)
+        val hidden = runCatching { AccessibilityIpc.orNull("ime_show_mode", 1_500L) { controller.setShowMode(AccessibilityService.SHOW_MODE_HIDDEN) } == true }.getOrDefault(false)
         if (!hidden) return
         try {
             withTimeoutOrNull(1_200) {
-                while (windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }) delay(70)
+                while (currentWindows().any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }) delay(70)
             }
         } finally {
             val restore = if (previous == AccessibilityService.SHOW_MODE_IGNORE_HARD_KEYBOARD) previous else AccessibilityService.SHOW_MODE_AUTO
-            runCatching { controller.setShowMode(restore) }
+            runCatching { AccessibilityIpc.orNull("ime_show_mode", 1_500L) { controller.setShowMode(restore) } }
         }
     }
 
     private fun visiblePoint(windowId: Int, bounds: Rect): Point? {
-        val windows = this.windows
+        val windows = currentWindows()
         val target = windows.firstOrNull { it.id == windowId } ?: return null
         val visible = Region(bounds)
         visible.op(target.screenRegion(), Region.Op.INTERSECT)
@@ -848,10 +1040,15 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
             suspendCancellableCoroutine<Boolean> { c ->
                 if (!c.isActive) return@suspendCancellableCoroutine
                 beforeTap()
-                if (!dispatchGesture(gesture, object : GestureResultCallback() {
-                        override fun onCompleted(g: GestureDescription?) { if (c.isActive) c.resume(true) }
-                        override fun onCancelled(g: GestureDescription?) { if (c.isActive) c.resume(false) }
-                    }, null) && c.isActive) c.resume(false)
+                val dispatched = try {
+                    AccessibilityIpc.call("dispatch_gesture", GESTURE_DISPATCH_TIMEOUT_MS) {
+                        dispatchGesture(gesture, object : GestureResultCallback() {
+                            override fun onCompleted(g: GestureDescription?) { if (c.isActive) c.resume(true) }
+                            override fun onCancelled(g: GestureDescription?) { if (c.isActive) c.resume(false) }
+                        }, null)
+                    }
+                } catch (_: AccessibilityIpc.HardTimeout) { throw ManualAction(R.string.gesture_timed_out) }
+                if (!dispatched && c.isActive) c.resume(false)
             }
         } ?: throw ManualAction(R.string.gesture_timed_out)
         if (!completed) throw ManualAction(R.string.gesture_interrupted)
@@ -884,10 +1081,10 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
 
     override suspend fun vision(o: Observation): String? {
         if (Build.VERSION.SDK_INT < 30 || o.pkg.isEmpty() || o.body.optBoolean("truncated")) return null
-        val w = windows.firstOrNull { it.id == o.window } ?: return null
+        val w = currentWindows().firstOrNull { it.id == o.window } ?: return null
         val crop = Rect().also(w::getBoundsInScreen)
         suspend fun unobstructed() = withContext(Dispatchers.Main.immediate) {
-            val visible = windows
+            val visible = currentWindows()
             val target = visible.firstOrNull { it.id == w.id } ?: return@withContext false
             if (Rect().also(target::getBoundsInScreen) != crop) return@withContext false
             visible.none { other ->

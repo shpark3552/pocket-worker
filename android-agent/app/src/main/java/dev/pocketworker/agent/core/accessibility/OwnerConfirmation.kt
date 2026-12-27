@@ -210,16 +210,43 @@ internal fun isDraftDeletePrimary(label: String) = Regex("""^선택삭제(?:영�
 internal val draftListCue = Regex("""임시\s*저장|임시\s*글|임시\s*초안|작성\s*중|작성중|draft""", RegexOption.IGNORE_CASE)
 internal val draftDeletePrompt = Regex("""(?:삭제|지우)[^.\n]{0,24}(?:하시겠|할까요|하겠습니까|됩니다|복구할\s*수\s*없|복구가\s*안|진행할까요)|(?:정말|계속)\s*(?:삭제|지울)""")
 private val draftDeletePayment = Regex("""결제|송금|이체|출금|입금|충전|구매|주문|계좌|카드\s*번호""", RegexOption.IGNORE_CASE)
-internal fun isDraftDeleteScreen(pkg: String, texts: List<String>): Boolean {
-    if (pkg != BLOG_APP_PACKAGE) return false
+internal fun isDraftDeleteScreen(pkg: String, texts: List<String>): Boolean = draftDeleteEvidence(pkg, texts).allowed
+
+/** What the draft-delete check saw, so the reason can go to the diagnostic log without any text. */
+internal data class DraftDeleteEvidence(val allowed: Boolean, val reason: String, val deleteLabel: Boolean, val primary: Boolean,
+                                        val prompt: Boolean, val cue: Boolean, val payment: Boolean, val transaction: Boolean,
+                                        val texts: Int)
+
+internal fun draftDeleteEvidence(pkg: String, texts: List<String>): DraftDeleteEvidence {
     val labels = texts.map { it.buttonCaption() }
-    if (labels.none(::isDraftDeleteLabel)) return false
-    if (!texts.any { draftListCue.containsMatchIn(it) }) return false
-    if (texts.any(::isTransactionTitle)) return false
-    if (texts.any { draftDeletePayment.containsMatchIn(it) }) return false
+    val deleteLabel = labels.any(::isDraftDeleteLabel)
+    val cue = texts.any { draftListCue.containsMatchIn(it) }
+    val transaction = texts.any(::isTransactionTitle)
+    val payment = texts.any { draftDeletePayment.containsMatchIn(it) }
     // 선택 삭제 itself is enough on the draft list; a bare 삭제/확인 needs the delete confirmation prompt.
-    return labels.any(::isDraftDeletePrimary) || texts.any { draftDeletePrompt.containsMatchIn(it) }
+    val primary = labels.any(::isDraftDeletePrimary)
+    val prompt = texts.any { draftDeletePrompt.containsMatchIn(it) }
+    val reason = when {
+        pkg != BLOG_APP_PACKAGE -> "other_app"
+        !deleteLabel -> "no_delete_label"
+        !cue -> "no_draft_cue"
+        transaction -> "transaction_title"
+        payment -> "payment_word"
+        !(primary || prompt) -> "no_primary_or_prompt"
+        else -> "ok"
+    }
+    return DraftDeleteEvidence(reason == "ok", reason, deleteLabel, primary, prompt, cue, payment, transaction, texts.size)
 }
+
+// A non-interactive container that has no clickable ancestor only lays out its children. A protected
+// word inside its own aggregated description (for example a WebView page description that lists the
+// whole NAVER Npay menu, including 포인트 사용 or 송금) must not turn that whole area into a blocked
+// zone; every real button inside already carries its own guard from its own label.
+internal fun layoutOnlyContainer(interactive: Boolean, childCount: Int, hasClickableAncestor: Boolean) =
+    !interactive && childCount > 0 && !hasClickableAncestor
+
+internal fun guardedTapRisk(risk: ControlRisk?, interactive: Boolean, childCount: Int, hasClickableAncestor: Boolean): ControlRisk? =
+    if (risk == null || layoutOnlyContainer(interactive, childCount, hasClickableAncestor)) null else risk
 
 internal enum class ControlRisk { OFFER, READOUT, AMOUNT, INCOMPLETE, PROMPT, PROTECTED }
 

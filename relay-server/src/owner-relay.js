@@ -1,4 +1,5 @@
 import { requestPreview, receivePreview } from "./pointer-preview.js";
+import { parseDiag, readDiag } from "./diag.js";
 import { attachMirror, endMirror, revokeMirror, signalMirror } from "./mirror.js";
 import { migrateDelegates, manage, authorization, budget, delegateView, serveDelegate } from "./delegates.js";
 import { CANCEL_GRACE_MS, DIRECT_TURN_TTL, cancelDue, readTurn, sessionRoute, submitAction } from "./direct-control.js";
@@ -80,6 +81,10 @@ export class OwnerRelay extends DurableObject {
     }
     if (!this.sql.exec("PRAGMA table_info(devices)").toArray().some(column => column.name === "last_active")) {
       this.sql.exec("ALTER TABLE devices ADD COLUMN last_active INTEGER");
+    }
+    if (!this.sql.exec("PRAGMA table_info(devices)").toArray().some(column => column.name === "diag")) {
+      this.sql.exec("ALTER TABLE devices ADD COLUMN diag TEXT");
+      this.sql.exec("ALTER TABLE devices ADD COLUMN diag_at INTEGER");
     }
     migrateDelegates(this.sql);
   }
@@ -277,7 +282,10 @@ export class OwnerRelay extends DurableObject {
     if (job.canResume && resumeSupported && ["QUEUED","RUNNING","DEVICE_LOCKED"].includes(job.state) && !job.control && !job.pending) {
       if (job.recovery) return;
       job.recovery={turnId:job.directTurn?.turnId || null};
-      if (job.directInFlight) job.checkLastAction=true;
+      // Selecting text or moving the caret never changes the document, so an interrupted one of
+      // those does not make the last action doubtful.
+      const selectionOnly=["SELECT_TEXT","SELECT_RANGE","MOVE_CURSOR"].includes(job.lastDirect?.type);
+      if (job.directInFlight && !selectionOnly) job.checkLastAction=true;
       if (!job.checkLastAction && job.directTurn?.retryBodyTurnId) job.recovery.retryBodyTurnId=job.directTurn.retryBodyTurnId;
       delete job.directInFlight;
       delete job.directTurn;
@@ -568,15 +576,17 @@ export class OwnerRelay extends DurableObject {
             const attachment = socket?.deserializeAttachment();
             const last = attachment?.lastActive || row.last_active;
             return {deviceId:row.id, displayName:row.name, connection:!socket ? "offline" : last && now-last>=60000 ? "hibernating" : "online",
-              supports_direct_control:attachment?.direct===true, supports_phone_control:attachment?.phoneControl===true, supports_operator:attachment?.operator===true, default_executor:links.get(row.id)?.operator?"pickle":"worker", ...(canManage && links.has(row.id)?{pickle_link:links.get(row.id)}:{}), last_activity_at:last ? iso(last) : null};
+              supports_direct_control:attachment?.direct===true, supports_phone_control:attachment?.phoneControl===true, supports_operator:attachment?.operator===true, default_executor:links.get(row.id)?.operator?"pickle":"worker", ...(canManage && links.has(row.id)?{pickle_link:links.get(row.id)}:{}), last_activity_at:last ? iso(last) : null, ...(row.diag_at ? {diag_updated_at: iso(row.diag_at)} : {})};
           });
           const jobs = (device ? this.sql.exec("SELECT * FROM jobs WHERE device=? ORDER BY active DESC,due DESC LIMIT 8",device)
             : this.sql.exec("SELECT * FROM jobs ORDER BY active DESC,due DESC LIMIT 16")).toArray()
             .map(r=>this.expire(r,now)).filter(Boolean).map(j=>status(j,now));
           const usage = this.meter.snapshot(now), reset = nextReset(usage.day);
           const percent = n => Math.round(n / 100000 * 10000) / 100;
+          const diagRow = device ? this.one("SELECT id,diag,diag_at FROM devices WHERE id=?", device) : null;
+          const diagnostics = diagRow?.diag ? { deviceId: diagRow.id, updatedAt: diagRow.diag_at ? iso(diagRow.diag_at) : null, entries: parseDiag(diagRow.diag).slice(-10) } : null;
           return json({...usage, can_register_worker:request.headers.get("X-Can-Register")==="1", can_manage_delegates:canManage, scope:"owner", server_time:iso(now), reset_at_utc:reset, seconds_until_reset:Math.ceil((Date.parse(reset)-now)/1000),
-            limits:{daily_requests:100000,daily_sqlite_writes:100000}, estimated_percent:{daily_requests:percent(usage.daily_requests),daily_sqlite_writes:percent(usage.daily_sqlite_writes)}, devices,jobs});
+            limits:{daily_requests:100000,daily_sqlite_writes:100000}, estimated_percent:{daily_requests:percent(usage.daily_requests),daily_sqlite_writes:percent(usage.daily_sqlite_writes)}, devices,jobs, ...(diagnostics ? {diagnostics} : {})});
         }
         if (path === "/v1/controller/socket") {
           const older = this.ctx.getWebSockets("controllers").filter(s=>(s.deserializeAttachment()?.onlyDevice||null)===scoped);
@@ -603,6 +613,17 @@ export class OwnerRelay extends DurableObject {
             catch { ws.close(1011, "delivery interrupted"); }
           }
           return json({ ok: true, deviceId: device, delivered }, 202);
+        }
+        // Owner-only diagnostic log of one device (or the newest device that has one).
+        if (path === "/v1/diag-log" && request.method === "GET") {
+          const wanted = new URL(request.url).searchParams.get("deviceId");
+          check(!wanted || !scoped || wanted === scoped, 403, "DEVICE_SCOPE");
+          const deviceId = wanted ? id(wanted) : scoped;
+          const row = deviceId ? this.one("SELECT id,name,diag,diag_at FROM devices WHERE id=?", deviceId)
+            : this.one("SELECT id,name,diag,diag_at FROM devices WHERE diag IS NOT NULL ORDER BY diag_at DESC LIMIT 1");
+          check(row, 404, "NOT_FOUND");
+          return json({ deviceId: row.id, displayName: row.name, server_time: iso(now), limit: 50,
+            updatedAt: row.diag_at ? iso(row.diag_at) : null, entries: parseDiag(row.diag) });
         }
         if (path === "/v1/devices") return json({ devices: (scoped ? this.sql.exec("SELECT id,name FROM devices WHERE id=?",scoped) : this.sql.exec("SELECT id,name FROM devices ORDER BY id")).toArray()
           .map(d => ({ deviceId: d.id, displayName: d.name, online: !!this.socket(d.id) })) });
@@ -666,6 +687,13 @@ export class OwnerRelay extends DurableObject {
           check(photo?.device === peer.device, 404, "NOT_FOUND");
           check(e.state === "saved" || e.state === "failed", 400, "INVALID_STATE");
           this.sql.exec("UPDATE photos SET state=?, reason=? WHERE id=?", e.state, e.reason === undefined ? null : string(e.reason, 200), photoId);
+          return;
+        }
+        // The worker's diagnostic ring (last 50 what-happened records). Stored for the owner-only
+        // /v1/diag-log endpoint; no ack is sent so a lost update just waits for the next flush.
+        if (e?.type === "DIAG_LOG") {
+          const entries = readDiag(e.entries);
+          this.sql.exec("UPDATE devices SET diag=?, diag_at=? WHERE id=? AND generation=?", JSON.stringify(entries), now, peer.device, peer.generation);
           return;
         }
         if (e.type === "MODEL_CALL") {

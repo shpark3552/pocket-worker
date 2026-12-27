@@ -1,12 +1,17 @@
 package dev.pocketworker.agent.core.accessibility
 
 import android.accessibilityservice.InputMethod
+import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.inputmethod.SurroundingText
 import androidx.annotation.RequiresApi
 import dev.pocketworker.agent.R
+import dev.pocketworker.agent.core.diag.DiagLog
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
+
+/** A range/phrase selection the editor refused or failed: the reason code goes to the client. */
+internal class EditRangeFailed(val reason: String, val detail: String) : ManualAction(R.string.edit_range_failed)
 
 internal val CURSOR_KEYS = setOf("ENTER", "BACKSPACE", "DELETE", "LEFT", "RIGHT", "UP", "DOWN")
 
@@ -23,7 +28,7 @@ private fun keyCodeOf(key: String): Int? = when (key) {
 
 @RequiresApi(33)
 private fun InputMethod.AccessibilityInputConnection.sample(before: Int = 64, after: Int = 64): SurroundingText? {
-    val s = getSurroundingText(before, after, 0) ?: return null
+    val s = surroundingIpc(before, after) ?: return null
     if (s.offset < 0 || s.selectionStart < 0 || s.selectionEnd < 0) return null
     if (s.selectionStart > s.text.length || s.selectionEnd > s.text.length) return null
     return s
@@ -37,8 +42,7 @@ private fun SurroundingText.caretAbs(): Int? {
 
 @RequiresApi(33)
 private fun InputMethod.AccessibilityInputConnection.pressKey(code: Int) {
-    sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
-    sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+    sendKeyIpc(code)
 }
 
 /** True once the editor text or selection differs from [before]. */
@@ -74,7 +78,7 @@ internal suspend fun AgentAccessibilityService.pressCursorKey(source: Observatio
         val beforeCaret = before.caretAbs() ?: throw ManualAction(R.string.selected_cursor_missing)
         val selected = before.selectionStart != before.selectionEnd
         unlocked()
-        val root = rootInActiveWindow ?: throw ScreenChanged()
+        val root = rootNow() ?: throw ScreenChanged()
         if (root.windowId != source.window || root.packageName?.toString() != source.pkg ||
             inputMethod?.currentInputEditorInfo !== editor) throw ScreenChanged()
 
@@ -149,7 +153,7 @@ internal suspend fun AgentAccessibilityService.moveCursorToPhrase(source: Observ
         val editor = ready.editor
         val connection = ready.connection
         if (!source.safeEditorChrome()) throw ScreenChanged()
-        val window = connection.getSurroundingText(4000, 4000, 0) ?: throw ManualAction(R.string.body_unverified)
+        val window = connection.surroundingIpc(4000, 4000) ?: throw ManualAction(R.string.body_unverified)
         if (window.offset < 0) throw ManualAction(R.string.body_unverified)
         val index = window.text.toString().indexOf(find)
         if (index < 0) throw ManualAction(R.string.edit_not_found)
@@ -157,10 +161,10 @@ internal suspend fun AgentAccessibilityService.moveCursorToPhrase(source: Observ
         val targetAbs = if (before) startAbs else startAbs + find.length
         val currentCaret = window.caretAbs() ?: throw ManualAction(R.string.selected_cursor_missing)
         unlocked()
-        val root = rootInActiveWindow ?: throw ScreenChanged()
+        val root = rootNow() ?: throw ScreenChanged()
         if (root.windowId != source.window || root.packageName?.toString() != source.pkg ||
             inputMethod?.currentInputEditorInfo !== editor) throw ScreenChanged()
-        connection.setSelection(targetAbs, targetAbs)
+        if (!connection.setSelectionIpc(targetAbs, targetAbs)) throw ManualAction(R.string.body_unverified)
         var moved = withTimeoutOrNull(900) {
             var placed = false
             while (!placed) {
@@ -200,14 +204,15 @@ private suspend fun moveByArrows(connection: InputMethod.AccessibilityInputConne
 internal suspend fun AgentAccessibilityService.selectBodyPhrase(source: Observation, find: String) {
     if (find.isEmpty() || find.length > SELECT_TEXT_LIMIT) throw ManualAction(R.string.edit_not_found)
     withCursorConnection(source) { ready ->
-        val editor = ready.editor
-        val connection = ready.connection
         if (!source.safeEditorChrome()) throw ScreenChanged()
-        val window = connection.getSurroundingText(4000, 4000, 0) ?: throw ManualAction(R.string.body_unverified)
-        if (window.offset < 0) throw ManualAction(R.string.body_unverified)
-        val index = window.text.toString().indexOf(find)
-        if (index < 0) throw ManualAction(R.string.edit_not_found)
-        selectBodyRangeAbs(source, editor, connection, window.offset + index, window.offset + index + find.length)
+        val started = SystemClock.elapsedRealtime()
+        val outcome = runSelection(ready.connection) { window -> planPhraseSelection(window, find) }
+        val ms = SystemClock.elapsedRealtime() - started
+        DiagLog.record("select_text", "ok" to outcome.ok, "reason" to outcome.reason, "fromLen" to find.length,
+            "startAbs" to outcome.startAbs, "endAbs" to outcome.endAbs, "reads" to outcome.reads, "ms" to ms)
+        if (outcome.ok) return@withCursorConnection
+        if (outcome.reason == "phrase_not_found" || outcome.reason == "phrase_empty") throw ManualAction(R.string.edit_not_found)
+        throw EditRangeFailed(outcome.reason, outcome.detail + ",ms=$ms")
     }
 }
 
@@ -217,47 +222,53 @@ internal const val SELECT_TEXT_LIMIT = 2000
 /**
  * Selects everything from [from] through [to] in the body, across paragraph and line breaks,
  * so a toolbar format (for example 인용구) applies to all of those lines at once.
+ *
+ * The selection runs on the accessibility IPC pool with a hard limit, and every call into the
+ * editor is guarded. Phrases are matched with line breaks folded (\n, \r\n and U+2028 all match),
+ * a reversed or missing phrase comes back as edit_range_failed:<reason> with the window length,
+ * caret and indexes, and a rejected selection leaves the text unchanged and keeps the session.
  */
 @RequiresApi(33)
 internal suspend fun AgentAccessibilityService.selectBodyRange(source: Observation, from: String, to: String) {
-    if (from.isEmpty() || to.isEmpty() || from.length > 200 || to.length > 200) throw ManualAction(R.string.edit_not_found)
+    val f = from.trim()
+    val t = to.trim()
+    if (f.isEmpty() || t.isEmpty() || f.length > 200 || t.length > 200) {
+        throw EditRangeFailed("invalid_phrase", "fromLen=${from.length},toLen=${to.length}")
+    }
     withCursorConnection(source) { ready ->
-        val editor = ready.editor
-        val connection = ready.connection
         if (!source.safeEditorChrome()) throw ScreenChanged()
-        val window = connection.getSurroundingText(4000, 4000, 0) ?: throw ManualAction(R.string.body_unverified)
-        if (window.offset < 0) throw ManualAction(R.string.body_unverified)
-        val text = window.text.toString()
-        val startIndex = text.indexOf(from)
-        if (startIndex < 0) throw ManualAction(R.string.edit_not_found)
-        val endIndex = text.indexOf(to, startIndex + from.length)
-        if (endIndex < 0) throw ManualAction(R.string.edit_not_found)
-        selectBodyRangeAbs(source, editor, connection, window.offset + startIndex, window.offset + endIndex + to.length)
+        val started = SystemClock.elapsedRealtime()
+        val outcome = runSelection(ready.connection) { window -> planRangeSelection(window, f, t) }
+        val ms = SystemClock.elapsedRealtime() - started
+        DiagLog.record("select_range", "ok" to outcome.ok, "reason" to outcome.reason, "fromLen" to f.length, "toLen" to t.length,
+            "startAbs" to outcome.startAbs, "endAbs" to outcome.endAbs, "reads" to outcome.reads, "ms" to ms)
+        if (!outcome.ok) throw EditRangeFailed(outcome.reason, outcome.detail + ",ms=$ms")
     }
 }
 
+/** Runs one phrase/range selection on the IPC pool (blocking editor calls happen off the main thread). */
 @RequiresApi(33)
-private suspend fun AgentAccessibilityService.selectBodyRangeAbs(
-    source: Observation, editor: android.view.inputmethod.EditorInfo,
-    connection: InputMethod.AccessibilityInputConnection, startAbs: Int, endAbs: Int
-) {
-    unlocked()
-    val root = rootInActiveWindow ?: throw ScreenChanged()
-    if (root.windowId != source.window || root.packageName?.toString() != source.pkg ||
-        inputMethod?.currentInputEditorInfo !== editor) throw ScreenChanged()
-    connection.setSelection(startAbs, endAbs)
-    val ok = withTimeoutOrNull(1200) {
-        var selected = false
-        while (!selected) {
-            delay(70)
-            val now = connection.sample(256, 256)
-            if (now != null) {
-                val start = now.offset + minOf(now.selectionStart, now.selectionEnd)
-                val end = now.offset + maxOf(now.selectionStart, now.selectionEnd)
-                selected = start == startAbs && end == endAbs
-            }
+private fun AgentAccessibilityService.runSelection(
+    connection: InputMethod.AccessibilityInputConnection, plan: (TextWindow) -> TextMatchPlan
+): RangeOutcome {
+    val io = object : RangeSelectionIo {
+        override fun window(): TextWindow? {
+            val s = connection.surroundingIpc(4000, 4000) ?: return null
+            return TextWindow(s.text.toString(), s.offset, s.selectionStart, s.selectionEnd)
         }
-        true
-    } == true
-    if (!ok) throw ManualAction(R.string.body_unverified)
+        override fun select(startAbs: Int, endAbs: Int) {
+            AccessibilityIpc.call("ime_set_selection", IME_TIMEOUT_MS) { connection.setSelection(startAbs, endAbs) }
+        }
+        override fun sample(): TextWindow? {
+            val s = connection.surroundingIpc(256, 256) ?: return null
+            return TextWindow(s.text.toString(), s.offset, s.selectionStart, s.selectionEnd)
+        }
+        override fun pause() { Thread.sleep(70) }
+    }
+    return try {
+        AccessibilityIpc.call("select_range", RANGE_SELECTION_TIMEOUT_MS) { executeSelection(io, plan = plan) }
+    } catch (e: AccessibilityIpc.HardTimeout) {
+        RangeOutcome(false, -1, -1, "timeout_" + e.timeoutMs, "", 0)
+    } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+    catch (e: Throwable) { RangeOutcome(false, -1, -1, "exception:" + e.javaClass.simpleName, e.message?.take(80) ?: "", 0) }
 }

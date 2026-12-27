@@ -2,6 +2,7 @@ package dev.pocketworker.agent.core.network
 
 import dev.pocketworker.agent.BuildConfig
 import dev.pocketworker.agent.R
+import dev.pocketworker.agent.core.diag.DiagLog
 import dev.pocketworker.agent.tr
 import android.os.SystemClock
 import kotlinx.coroutines.CancellationException
@@ -192,6 +193,7 @@ internal class RelayClient(private val api: RelayApi, private val role: String =
                             state(true, null)
                             log("$tag HTTP $code ${openedAt - start}ms")
                             log(tr(R.string.relay_connected))
+                            DiagLog.record("ws_open", "ms" to (openedAt - start), "status" to code)
                             receive(ws, events.messages)
                         } finally {
                             watch?.cancel()
@@ -219,6 +221,8 @@ internal class RelayClient(private val api: RelayApi, private val role: String =
                 val retryAfter = (e as? HttpFailure)?.retryAfter ?: 0L
                 val close = (e as? SocketClosed)?.code
                 log("$tag $stage ${now - start}ms $endpoint " + RelayDiagnostics.describe(e, token))
+                DiagLog.record("ws_error", "stage" to stage, "ms" to (now - start), "close" to (close ?: 0),
+                    "status" to (status ?: 0), "msg" to RelayDiagnostics.describe(e, token))
                 if (openedAt != 0L && now - openedAt >= 60_000) {
                     attempt = 0
                     recovered = false

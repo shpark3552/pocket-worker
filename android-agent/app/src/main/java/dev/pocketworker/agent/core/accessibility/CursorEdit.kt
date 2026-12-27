@@ -31,7 +31,7 @@ internal suspend fun AgentAccessibilityService.withCursorConnection(
     val flag = AccessibilityServiceInfo.FLAG_INPUT_METHOD_EDITOR
     val info = serviceInfo ?: throw ManualAction(R.string.enable_service)
     val added = info.flags and flag == 0
-    if (added) serviceInfo = info.apply { flags = flags or flag }
+    if (added) applyServiceInfo(info.apply { flags = flags or flag })
     val previousWindow = activeBodyWindow
     activeBodyWindow = source.pkg to source.window
     try {
@@ -39,7 +39,7 @@ internal suspend fun AgentAccessibilityService.withCursorConnection(
         block(ready)
     } finally {
         activeBodyWindow = previousWindow
-        if (added) serviceInfo?.let { current -> serviceInfo = current.apply { flags = flags and flag.inv() } }
+        if (added) serviceInfo?.let { current -> applyServiceInfo(current.apply { flags = flags and flag.inv() }) }
     }
 }
 
@@ -55,7 +55,7 @@ private suspend fun AgentAccessibilityService.awaitCursorConnection(source: Obse
     fun binding(beforeWrite: Boolean): CursorConnection? {
         unlocked()
         if (beforeWrite) clearCache()
-        val root = rootInActiveWindow ?: return null
+        val root = rootNow() ?: return null
         if (root.windowId != source.window || root.packageName?.toString() != source.pkg) throw ScreenChanged()
         val method = inputMethod ?: return null
         val editor = method.currentInputEditorInfo ?: return null
@@ -65,7 +65,7 @@ private suspend fun AgentAccessibilityService.awaitCursorConnection(source: Obse
         if (titleId != null && fieldName == titleId) return null
         if (!ordinaryBodyMetadata(fieldName?.substringAfterLast('/')) || !ordinaryBodyMetadata(editor.fieldName) ||
             !ordinaryBodyMetadata(editor.hintText)) return null
-        val focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        val focus = root.focusInputNow()
         if (focus?.isPassword == true || focus?.titleField() == true) return null
         if (anchor != null && focus == anchor) return null
         if (focus != null && focus.isInputField() && !focus.ordinaryBodyField()) return null
@@ -117,7 +117,7 @@ internal suspend fun AgentAccessibilityService.editCursorBody(
             return sample.selectionStart
         }
 
-        val before = connection.getSurroundingText(window, 0, 0) ?: throw ManualAction(R.string.body_unverified)
+        val before = connection.surroundingIpc(window, 0, 0) ?: throw ManualAction(R.string.body_unverified)
         val caret = caretOf(before) ?: throw ManualAction(R.string.selected_cursor_missing)
         if (caret < deleteCount) throw ManualAction(if (findText != null) R.string.edit_not_found else R.string.body_unverified)
         if (findText != null && before.text.substring(caret - deleteCount, caret).toString() != findText)
@@ -127,7 +127,7 @@ internal suspend fun AgentAccessibilityService.editCursorBody(
         val prefixTail = expectedPrefix.takeLast(24)
 
         fun deletionSeen(): Boolean {
-            val sample = connection.getSurroundingText(window, 0, 0) ?: return false
+            val sample = connection.surroundingIpc(window, 0, 0) ?: return false
             val now = caretOf(sample) ?: return false
             if (sample.offset + now != beforeAbs - deleteCount) return false
             if (prefixTail.isEmpty()) return true
@@ -135,7 +135,7 @@ internal suspend fun AgentAccessibilityService.editCursorBody(
             return sample.text.substring(now - prefixTail.length, now).toString() == prefixTail
         }
         fun textMoved(): Boolean {
-            val sample = connection.getSurroundingText(window, 0, 0) ?: return true
+            val sample = connection.surroundingIpc(window, 0, 0) ?: return true
             val now = caretOf(sample)
             return now == null || sample.offset + now != beforeAbs || sample.text.toString() != before.text.toString()
         }
@@ -149,16 +149,15 @@ internal suspend fun AgentAccessibilityService.editCursorBody(
         } == true
 
         unlocked()
-        val root = rootInActiveWindow ?: throw ScreenChanged()
+        val root = rootNow() ?: throw ScreenChanged()
         if (root.windowId != source.window || root.packageName?.toString() != source.pkg ||
             inputMethod?.currentInputEditorInfo !== editor) throw ScreenChanged()
-        if (titleOnScreen && root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.titleField() == true) throw ScreenChanged()
-        connection.deleteSurroundingText(deleteCount, 0)
+        if (titleOnScreen && root.focusInputNow()?.titleField() == true) throw ScreenChanged()
+        connection.deleteSurroundingIpc(deleteCount, 0)
         var deleted = awaitDeletion(900)
         if (!deleted && !textMoved()) {
             repeat(deleteCount) {
-                connection.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
-                connection.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
+                connection.sendKeyIpc(KeyEvent.KEYCODE_DEL)
                 delay(35)
             }
             deleted = awaitDeletion(1600)
@@ -169,13 +168,13 @@ internal suspend fun AgentAccessibilityService.editCursorBody(
             val insertion = replace
             val tail = insertion.takeLast(96)
             val expectedAbs = beforeAbs - deleteCount + insertion.length
-            connection.commitText(insertion, 1, null)
+            connection.commitTextIpc(insertion, 1)
             val inserted = withTimeoutOrNull(1800) {
                 var ok = false
                 while (!ok) {
                     delay(90)
                     if (inputMethod?.currentInputEditorInfo !== editor) return@withTimeoutOrNull false
-                    val sample = connection.getSurroundingText(window.coerceAtLeast(96), 0, 0)
+                    val sample = connection.surroundingIpc(window.coerceAtLeast(96), 0, 0)
                     val now = if (sample == null) null else caretOf(sample)
                     if (sample == null || now == null || sample.offset + now != expectedAbs) continue
                     if (tail.isNotEmpty() && (now < tail.length || sample.text.substring(now - tail.length, now).toString() != tail)) continue
@@ -186,7 +185,7 @@ internal suspend fun AgentAccessibilityService.editCursorBody(
             if (!inserted) {
                 // Some smart editors ignore commitText but paste the same text from the clipboard.
                 // Only paste when the editor still sits exactly where the deletion left the caret.
-                val state = connection.getSurroundingText(8, 8, 0)
+                val state = connection.surroundingIpc(8, 8, 0)
                 val caretNow = state?.takeIf { it.selectionStart == it.selectionEnd && it.selectionStart in 0..it.text.length }
                     ?.let { it.offset + it.selectionStart }
                 if (caretNow != beforeAbs - deleteCount) throw ManualAction(R.string.body_unverified)
@@ -205,14 +204,13 @@ internal suspend fun AgentAccessibilityService.pasteAtCursor(
     val clipboard = getSystemService(ClipboardManager::class.java) ?: return false
     runCatching { clipboard.setPrimaryClip(ClipData.newPlainText("pocket-worker", insertion)) }.getOrNull() ?: return false
     delay(120)
-    connection.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_PASTE))
-    connection.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_PASTE))
+    connection.sendKeyIpc(KeyEvent.KEYCODE_PASTE)
     return withTimeoutOrNull(1800) {
         var ok = false
         while (!ok) {
             delay(90)
             if (inputMethod?.currentInputEditorInfo !== editor) return@withTimeoutOrNull false
-            val sample = connection.getSurroundingText((insertion.length + 8).coerceAtMost(3000), 0, 0)
+            val sample = connection.surroundingIpc((insertion.length + 8).coerceAtMost(3000), 0, 0)
             val caret = sample?.takeIf { it.selectionStart == it.selectionEnd && it.selectionStart in 0..it.text.length }?.selectionStart
             if (sample != null && caret != null && sample.offset + caret == expectedAbs &&
                 (tail.isEmpty() || (caret >= tail.length && sample.text.substring(caret - tail.length, caret).toString() == tail))) ok = true

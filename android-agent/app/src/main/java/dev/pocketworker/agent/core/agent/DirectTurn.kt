@@ -7,7 +7,9 @@ import dev.pocketworker.agent.core.accessibility.Observation
 import dev.pocketworker.agent.core.accessibility.clearCenter
 import dev.pocketworker.agent.core.accessibility.clickControl
 import dev.pocketworker.agent.core.accessibility.isDraftLabel
+import dev.pocketworker.agent.core.accessibility.isDraftDeleteLabel
 import dev.pocketworker.agent.core.accessibility.isPublishLabel
+import dev.pocketworker.agent.core.accessibility.draftDeleteScreen
 import dev.pocketworker.agent.core.accessibility.writingLabel
 import dev.pocketworker.agent.tr
 import org.json.JSONArray
@@ -18,6 +20,7 @@ internal class DirectTurn(private val view: Observation, private val app: String
     private val controls = linkedMapOf<String, Pair<String, String>>()
     private val text = linkedSetOf<String>()
     private val inApp = if (phoneApps == null) view.pkg == app else view.pkg in phoneApps
+    private val draftDelete = view.draftDeleteScreen()
     private val approvalButton = Regex("승인(?:하고 계속)?|approve(?: and continue)?",RegexOption.IGNORE_CASE)
 
     init {
@@ -52,7 +55,7 @@ internal class DirectTurn(private val view: Observation, private val app: String
         }
         val offered = if (candidates.size<=32) candidates.entries.toList() else candidates.entries.sortedBy {
             val (kind,label)=it.value
-            if (kind=="field" || isDraftLabel(label) || isPublishLabel(label)) 0 else 1
+            if (kind=="field" || isDraftLabel(label) || isPublishLabel(label) || (draftDelete && isDraftDeleteLabel(label))) 0 else 1
         }.take(32)
         for ((id,control) in offered) controls[id]=control
     }

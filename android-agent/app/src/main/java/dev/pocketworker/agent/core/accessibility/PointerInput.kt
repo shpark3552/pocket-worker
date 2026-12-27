@@ -69,8 +69,8 @@ private data class PreviewGeometry(val display: Rect, val window: Rect, val visi
 @Suppress("DEPRECATION")
 @RequiresApi(33)
 private fun AgentAccessibilityService.pointerGeometry(o: Observation): PreviewGeometry? {
-    val root = rootInActiveWindow ?: return null
-    val all = windows
+    val root = rootNow() ?: return null
+    val all = currentWindows()
     val app = all.singleOrNull { it.id == o.window && it.type == AccessibilityWindowInfo.TYPE_APPLICATION } ?: return null
     if (root.windowId != o.window || root.packageName?.toString() != o.pkg || app.displayId != android.view.Display.DEFAULT_DISPLAY) return null
     val display = getSystemService(android.hardware.display.DisplayManager::class.java).getDisplay(app.displayId) ?: return null
@@ -81,20 +81,24 @@ private fun AgentAccessibilityService.pointerGeometry(o: Observation): PreviewGe
     // Another window of the same app drawn above this one (a popup menu or a floating editor
     // toolbar) belongs in the picture too, so its buttons are visible and can be tapped.
     val related=layers.filter { it.type==AccessibilityWindowInfo.TYPE_APPLICATION && it.id!=app.id &&
-        it.root?.packageName?.toString()==o.pkg && !Rect().also(it::getBoundsInScreen).isEmpty }
+        windowRootNow(it)?.packageName?.toString()==o.pkg && !Rect().also(it::getBoundsInScreen).isEmpty }
     val whole=Build.VERSION.SDK_INT==33 || related.isNotEmpty()
     val visible=Region(window)
     if (whole) {
         visible.setEmpty()
         for (layer in layers) {
             val region=Region().also(layer::getRegionInScreen)
-            val safe=layer.id==app.id || layer in related && layer.root?.let { safePreviewWindow(it,o.pkg) }==true
+            val safe=layer.id==app.id || layer in related && windowRootNow(layer)?.let { safePreviewWindow(it,o.pkg) }==true
             visible.op(region,if(safe) Region.Op.UNION else Region.Op.DIFFERENCE)
         }
     }
     visible.op(screen,Region.Op.INTERSECT)
     return if (visible.isEmpty) null else PreviewGeometry(screen,window,visible,whole,display.rotation)
 }
+
+@RequiresApi(33)
+private fun AgentAccessibilityService.boundedGeometry(o: Observation): PreviewGeometry? =
+    AccessibilityIpc.orNull("pointer_geometry", 2_000L) { pointerGeometry(o) }
 
 internal enum class PointerCapture { PREVIEW, VERIFY_TAP, VERIFY_TEXT }
 
@@ -105,18 +109,18 @@ internal const val PREVIEW_BYTES = 190_000
 internal const val PREVIEW_BASE64_LIMIT = 260_000
 
 @RequiresApi(33)
-internal suspend fun AgentAccessibilityService.capturePointer(o: Observation, token: String, mode: PointerCapture = PointerCapture.PREVIEW): AppPreview? = withContext(Dispatchers.Main.immediate) {
+internal suspend fun AgentAccessibilityService.capturePointer(o: Observation, token: String, mode: PointerCapture = PointerCapture.PREVIEW): AppPreview? = withContext(Dispatchers.IO) {
     if (!pointerAvailable(o)) return@withContext null
     kotlinx.coroutines.delay((550 - (SystemClock.elapsedRealtime()-pointerCaptureAt)).coerceAtLeast(0))
     val latest = observe()
     if (latest.pkg != o.pkg || latest.window != o.window || latest.panes != o.panes || !pointerAvailable(latest)) return@withContext null
-    val geometry = pointerGeometry(o) ?: return@withContext null
+    val geometry = boundedGeometry(o) ?: return@withContext null
     pointerCaptureAt = SystemClock.elapsedRealtime()
     val raw = captureAppWindow(o.window,geometry.wholeDisplay) ?: return@withContext null
     try {
         val (screen, window, visible) = geometry
         val after = observe()
-        if (after.pkg != o.pkg || after.window != o.window || after.panes != latest.panes || !pointerAvailable(after) || !geometry.matches(pointerGeometry(o))) return@withContext null
+        if (after.pkg != o.pkg || after.window != o.window || after.panes != latest.panes || !pointerAvailable(after) || !geometry.matches(boundedGeometry(o))) return@withContext null
         val destination = when {
             !geometry.wholeDisplay && raw.width == window.width() && raw.height == window.height() -> window
             raw.width == screen.width() && raw.height == screen.height() -> screen
@@ -134,8 +138,10 @@ internal suspend fun AgentAccessibilityService.capturePointer(o: Observation, to
                 canvas.drawBitmap(raw,null,destination,android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG))
                 if (geometry.wholeDisplay && small.isBlackFrame()) return@withContext null
                 fun frame(jpeg: String): AppPreview {
-                    val layout = if (mode == PointerCapture.VERIFY_TEXT) null else rootInActiveWindow?.let {
-                        PointerLayout.read(it, after, small, RewardCapture(raw, destination, window, visible))
+                    val layout = if (mode == PointerCapture.VERIFY_TEXT) null else rootNow()?.let { root ->
+                        AccessibilityIpc.orNull("pointer_layout", POINTER_LAYOUT_TIMEOUT_MS) {
+                            PointerLayout.read(root, after, small, RewardCapture(raw, destination, window, visible))
+                        }
                     }
                     return AppPreview(token, o.id, o.pkg, o.window, screen, window, geometry.rotation, after.panes, jpeg,
                         SystemClock.elapsedRealtime(), if (mode == PointerCapture.VERIFY_TAP) emptyList() else after.previewControls(), layout)
@@ -271,7 +277,7 @@ internal suspend fun AgentAccessibilityService.consumeTapPoint(source: Observati
             if (!before.stillShows(final,point,old.area)) changed()
         }
         requireCurrent()
-        val geometry = pointerGeometry(source) ?: changed()
+        val geometry = boundedGeometry(source) ?: changed()
         if (geometry.display != old.area || geometry.window != old.windowBounds || geometry.rotation != old.rotation) changed()
         requireBodyPointVisible(source.window, point)
         unlocked()
