@@ -7,7 +7,9 @@ import { Usage, nextReset } from "./usage.js";
 import { DAY, DIRECT_SESSION_LIFETIME, JOB_LIFETIME, PHOTO_LIMIT, PHOTO_TYPES, TERMINAL, Fault, bodyText, check, failure, fields, id, json, parse, photoName, photoSignature, string } from "./common.js";
 
 const PHOTO_KEEP = 24 * 60 * 60_000;
-const DIRECT_STEPS = [50, 200];
+// A direct session on a phone that supports resume runs without a time or step cap: the owner stops
+// it with 직접 제어 중지, or finishes it with 완료. 2000 is the extended limit an older job may carry.
+const DIRECT_STEPS = [50, 200, 2000];
 
 const REPORT_STATES = ["RUNNING", "PENDING_APPROVAL", "PENDING_INPUT", "DEVICE_LOCKED", "REAUTH_REQUIRED",
   "DONE", "FAILED", "CANCELLED", "OUTCOME_UNKNOWN"];
@@ -263,6 +265,8 @@ export class OwnerRelay extends DurableObject {
       if (job.deadline === null) {
         if (!ws.deserializeAttachment()?.persistentDirect) return;
         message={...message, persistentDirect:true, directSession:true, controlScope:"phone", operator:true};
+        // A personal direct session with no time limit ends on 완료 as well as 직접 제어 중지.
+        if (job.personalDirect) message.finishOnDone=true;
       }
       try { ws.send(JSON.stringify({ ...message, commandId: job.id, seq: job.seq, step: job.step, deadline: job.deadline === null ? null : iso(job.deadline) })); }
       catch { ws.close(1011, "delivery interrupted"); }
@@ -358,8 +362,9 @@ export class OwnerRelay extends DurableObject {
       const active=this.expire(this.one("SELECT * FROM jobs WHERE device=? AND active=1",device),now);
       if(active && !TERMINAL.has(active.state)) {
         const sameChannel=delegate ? active.delegateId===delegate.id : !active.delegateId || active.controllerDispatch;
-        const idlePersonal=delegate?.phone_operator===1 && active.personalDirect && active.directSession &&
-          ["QUEUED","RUNNING"].includes(active.state) && !active.lastDirect && !active.directInFlight;
+        const idlePersonal=active.personalDirect && active.directSession &&
+          ["QUEUED","RUNNING"].includes(active.state) &&
+          (active.recovery || !active.lastDirect && !active.directInFlight);
         if(idlePersonal || (sameChannel && ["PENDING_INPUT","PENDING_APPROVAL"].includes(active.state))) {
           active.switchRequest=requestId;
           await this.cancel(active,now);
@@ -421,15 +426,19 @@ export class OwnerRelay extends DurableObject {
     const active = this.expire(this.one("SELECT * FROM jobs WHERE active=1 AND device=?", deviceId), now);
     check(!active || TERMINAL.has(active.state), 409, "DEVICE_BUSY");
     const persistentDirect=delegate?.reusable===1 && delegate.phone_operator===1 && delegate.expires===null && worker.deserializeAttachment()?.persistentDirect;
+    // Personal direct control from the owner's /control page has no time limit either: the session
+    // ends only when the owner stops it (직접 제어 중지) or presses 완료. A worker app that cannot
+    // hold a persistent session (before beta.39) keeps the old hour-long cap.
+    const unlimitedDirect=directSession && !delegate && worker.deserializeAttachment()?.persistentDirect===true;
     // Direct-control sessions edit a long draft in one job, so they last an hour instead of 15 minutes.
     const lifetime = directSession ? DIRECT_SESSION_LIFETIME : JOB_LIFETIME;
-    const job = { id: crypto.randomUUID(), requestId, deviceId, goal, language, started:now, delegateId:delegate?.id ?? null, directApp:delegate?.direct_app ?? null, deadline:persistentDirect ? null : Math.min(now + lifetime,delegate?.expires ?? Infinity),
+    const job = { id: crypto.randomUUID(), requestId, deviceId, goal, language, started:now, delegateId:delegate?.id ?? null, directApp:delegate?.direct_app ?? null, deadline:persistentDirect || unlimitedDirect ? null : Math.min(now + lifetime,delegate?.expires ?? Infinity),
       step: 0, seq: 0, history: [], decisions: [], pending: null, control: null };
     if (delegate?.direct_app && delegate.reviewer==="delegate") job.reviewer="delegate";
     if (delegate?.phone_scope===1 || personalDirect) job.controlScope="phone";
     if (delegate?.phone_operator===1 || personalDirect) job.operator=true;
     if (directSession || job.operator) job.directSession=true;
-    if (isDirect(job) && !persistentDirect && worker.deserializeAttachment()?.extendedSteps) job.stepLimit=worker.deserializeAttachment().directSteps || 50;
+    if (isDirect(job) && !persistentDirect && !unlimitedDirect && worker.deserializeAttachment()?.extendedSteps) job.stepLimit=worker.deserializeAttachment().directSteps || 50;
     if (job.directSession && worker.deserializeAttachment()?.resumeDirect) job.canResume=true;
     if (personalDirect) job.personalDirect=true;
     if (fromController && delegate) job.controllerDispatch=true;

@@ -38,6 +38,17 @@ class WorkerForegroundService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var connection: Job? = null
     @Volatile private var currentEngine: AgentEngine? = null
+    // The job wake lock is kept here so a detached (stuck) engine's hold can be released at once.
+    private var jobLock: PowerManager.WakeLock? = null
+    private fun acquireJobLock(hold: Long) {
+        val lock = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PocketWorker:job").apply { setReferenceCounted(false) }
+        jobLock = lock
+        if (hold == 0L) lock.acquire() else lock.acquire(hold)
+    }
+    private fun releaseJobLock() {
+        val lock = jobLock; jobLock = null
+        runCatching { if (lock != null && lock.isHeld) lock.release() }
+    }
     private fun progress(frame: JSONObject) {
         val now = System.currentTimeMillis()
         timeline.update { old ->
@@ -118,19 +129,18 @@ class WorkerForegroundService : Service() {
                     val inbox = PhotoInbox(applicationContext, store, ws::send, ::log)
                     runWorkerCommands(frames, { msg -> AgentEngine(store, msg, ws::send, ::log, progress = ::progress) },
                         onPhoto = { photo -> inbox.handle(photo) },
-                        onUpdate = { message -> AppUpdater.acceptPush(applicationContext, RelayApi(store), message) }) { engine ->
+                        onUpdate = { message -> AppUpdater.acceptPush(applicationContext, RelayApi(store), message) },
+                        onAbandoned = { releaseJobLock() }) { engine ->
                         currentEngine = engine
-                        val lock = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"PocketWorker:job")
                         try {
-                            val hold = engine.wakeLockMillis
-                            if (hold == 0L) lock.acquire() else lock.acquire(hold)
+                            acquireJobLock(engine.wakeLockMillis)
                             engine.run()
                         } catch (e: CancellationException) { throw e }
                         catch (e: Exception) { log(e.message?.take(120) ?: tr(R.string.job_end)) }
                         finally {
                             currentEngine = null
                             activeStep.value = null
-                            if (lock.isHeld) lock.release()
+                            releaseJobLock()
                             runCatching { AppUpdater.checkInBackground(applicationContext, RelayApi(store)) }
                         }
                     }
@@ -168,33 +178,50 @@ class WorkerForegroundService : Service() {
 internal suspend fun runWorkerCommands(frames: ReceiveChannel<String>, create: (JSONObject) -> AgentEngine,
                                        onPhoto: suspend (JSONObject) -> Unit = {},
                                        onUpdate: (JSONObject) -> Unit = {},
-                                       execute: suspend (AgentEngine) -> Unit) = coroutineScope {
+                                       onAbandoned: () -> Unit = {},
+                                       execute: suspend (AgentEngine) -> Unit) {
     val routed = ConcurrentHashMap<String, AgentEngine>()
     val ready = Channel<AgentEngine>(1)
     val executing = java.util.concurrent.atomic.AtomicReference<AgentEngine?>()
-    val runner = launch {
+    // The runner is not a child of the socket coroutine. When the socket drops while an action is
+    // stuck in a framework call (for example a WebView click), cancelling the engine cannot finish
+    // at once; waiting for it used to hold the reconnect loop and the tablet looked offline for
+    // minutes. After a short grace the stuck engine is detached and the reconnect can go on.
+    val runnerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    val runner = runnerScope.launch {
         for (engine in ready) {
             executing.set(engine)
             try { execute(engine) }
-            finally { routed.remove(engine.id, engine); executing.set(null) }
+            finally { routed.remove(engine.id, engine); executing.compareAndSet(engine, null) }
         }
     }
     try {
-        for (raw in frames) {
-            val message = JSONObject(raw)
-            val kind = message.optString("type")
-            if (kind == "ERROR") { executing.get()?.receive(message); continue }
-            if (kind == "PHOTO") { launch { runCatching { onPhoto(message) } }; continue }
-            // A one-tap update alert from the relay/dashboard has no command to run on the phone.
-            if (kind == "UPDATE_NOTIFY") { launch { runCatching { onUpdate(message) } }; continue }
-            val id = message.optString("commandId")
-            if (id.isEmpty()) continue
-            val engine = routed[id]
-            if (engine != null) { engine.receive(message); continue }
-            if (kind !in setOf("COMMAND","RESUME","RESUME_DIRECT","CANCEL","APPROVAL_DECISION","INPUT_ANSWER")) continue
-            val next = create(message)
-            routed[id] = next
-            if (ready.trySend(next).isFailure) throw IOException(tr(R.string.buffer_full))
+        coroutineScope {
+            for (raw in frames) {
+                val message = JSONObject(raw)
+                val kind = message.optString("type")
+                if (kind == "ERROR") { executing.get()?.receive(message); continue }
+                if (kind == "PHOTO") { launch { runCatching { onPhoto(message) } }; continue }
+                // A one-tap update alert from the relay/dashboard has no command to run on the phone.
+                if (kind == "UPDATE_NOTIFY") { launch { runCatching { onUpdate(message) } }; continue }
+                val id = message.optString("commandId")
+                if (id.isEmpty()) continue
+                val engine = routed[id]
+                if (engine != null) { engine.receive(message); continue }
+                if (kind !in setOf("COMMAND","RESUME","RESUME_DIRECT","CANCEL","APPROVAL_DECISION","INPUT_ANSWER")) continue
+                val next = create(message)
+                routed[id] = next
+                if (ready.trySend(next).isFailure) throw IOException(tr(R.string.buffer_full))
+            }
         }
-    } finally { ready.cancel(); runner.cancelAndJoin() }
+    } finally {
+        ready.cancel()
+        runner.cancel()
+        val finished = withTimeoutOrNull(1_500) { runner.join(); true } ?: false
+        if (!finished) {
+            executing.get()?.abandoned = true
+            runCatching { onAbandoned() }
+        }
+        runnerScope.cancel()
+    }
 }

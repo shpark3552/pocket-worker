@@ -17,6 +17,9 @@ const nodeId = value => {
 // Precise keys at the body cursor: line breaks, deletions and caret movement.
 const cursorKeys = new Set(["ENTER","BACKSPACE","DELETE","LEFT","RIGHT","UP","DOWN"]);
 export const BODY_TEXT_LIMIT = 4000;
+// A selected phrase can now span several paragraphs (a summary line and its bullet list), so the
+// quote/format toolbar applies to all of those lines at once.
+export const SELECT_TEXT_LIMIT = 2000;
 // A single screen turn waits this long for the operator's next action. A direct session belongs to a
 // remote operator who reads the phone picture before acting, so its turns last 10 minutes instead of
 // the 3-minute limit of ordinary jobs (the session deadline still caps every turn).
@@ -73,7 +76,11 @@ export function readAction(input) {
     }
     case "SELECT_TEXT": {
       fields(input,["type","find"]);
-      return {type,find:string(input.find,200)};
+      return {type,find:string(input.find,SELECT_TEXT_LIMIT)};
+    }
+    case "SELECT_RANGE": {
+      fields(input,["type","from","to"]);
+      return {type,from:string(input.from,200),to:string(input.to,200)};
     }
     case "TYPE_AT_POINT":
     case "POINTER_TAP":
@@ -129,12 +136,12 @@ export async function submitAction(relay,job,data,now) {
   if (action.type==="TYPE_AT_POINT") check(phone && job.operator && turn.pointText===true,409,"CONTROL_NOT_OFFERED");
   if (action.type==="ENTER") check(phone && job.operator && turn.enterKey===true,409,"CONTROL_NOT_OFFERED");
   if (action.type==="TYPE_BODY") check(phone && job.operator && turn.bodyInput===true,409,"CONTROL_NOT_OFFERED");
-  if (["DELETE_CHARS","REPLACE_TEXT","KEY","MOVE_CURSOR","SELECT_TEXT"].includes(action.type)) check(phone && job.operator && turn.editText===true,409,"CONTROL_NOT_OFFERED");
+  if (["DELETE_CHARS","REPLACE_TEXT","KEY","MOVE_CURSOR","SELECT_TEXT","SELECT_RANGE"].includes(action.type)) check(phone && job.operator && turn.editText===true,409,"CONTROL_NOT_OFFERED");
   if (action.nodeId) check(turn.controls.some(c=>c.id===action.nodeId && c.kind===(action.type==="TYPE"?"field":"tap")),409,"CONTROL_NOT_OFFERED");
   const ws=relay.socket(job.deviceId);
   const capabilities=ws?.deserializeAttachment();
   check(capabilities?.direct===true && (!phone || capabilities.phoneControl===true) && (!job.operator || capabilities.operator===true),409,"DIRECT_WORKER_UNAVAILABLE");
-  job.lastDirect={turnId,hash:actionHash,...(["TYPE_BODY","TYPE_AT_POINT","DELETE_CHARS","REPLACE_TEXT","KEY","MOVE_CURSOR","SELECT_TEXT"].includes(action.type)?{bodyInput:true}:{})};
+  job.lastDirect={turnId,hash:actionHash,...(["TYPE_BODY","TYPE_AT_POINT","DELETE_CHARS","REPLACE_TEXT","KEY","MOVE_CURSOR","SELECT_TEXT","SELECT_RANGE"].includes(action.type)?{bodyInput:true}:{})};
   if (job.reviewer==="delegate") job.lastDirect.canRequestApproval=turn.inApp && ["CLICK","TYPE","SCROLL","BACK"].includes(action.type);
   if (action.type!=="REFRESH") delete job.checkLastAction;
   job.directInFlight=true;

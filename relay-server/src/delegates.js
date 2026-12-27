@@ -118,7 +118,7 @@ export function delegateView(job,now) {
   if (job.checkLastAction && !TERMINAL.has(job.state)) view.check_last_action=true;
   if (job.directApp) view.directApp=job.directApp;
   if (job.controlScope==="phone") view.controlScope="phone";
-  if (job.deadline===null) view.persistentDirect=true;
+  if (job.deadline===null) { view.persistentDirect=true; if (job.personalDirect) view.unlimited=true; }
   else if (job.stepLimit) view.stepLimit=job.stepLimit;
   if (job.state==="RUNNING" && turnAvailable(job.directTurn,now)) view.directTurn=job.directTurn;
   if (job.state==="PENDING_APPROVAL" && job.pending) {

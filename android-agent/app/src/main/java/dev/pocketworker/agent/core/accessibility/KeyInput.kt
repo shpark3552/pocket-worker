@@ -198,7 +198,7 @@ private suspend fun moveByArrows(connection: InputMethod.AccessibilityInputConne
 /** Selects [find] in the body so a toolbar format (quote, bold, size) applies to exactly that text. */
 @RequiresApi(33)
 internal suspend fun AgentAccessibilityService.selectBodyPhrase(source: Observation, find: String) {
-    if (find.isEmpty() || find.length > 200) throw ManualAction(R.string.edit_not_found)
+    if (find.isEmpty() || find.length > SELECT_TEXT_LIMIT) throw ManualAction(R.string.edit_not_found)
     withCursorConnection(source) { ready ->
         val editor = ready.editor
         val connection = ready.connection
@@ -207,26 +207,57 @@ internal suspend fun AgentAccessibilityService.selectBodyPhrase(source: Observat
         if (window.offset < 0) throw ManualAction(R.string.body_unverified)
         val index = window.text.toString().indexOf(find)
         if (index < 0) throw ManualAction(R.string.edit_not_found)
-        val startAbs = window.offset + index
-        val endAbs = startAbs + find.length
-        unlocked()
-        val root = rootInActiveWindow ?: throw ScreenChanged()
-        if (root.windowId != source.window || root.packageName?.toString() != source.pkg ||
-            inputMethod?.currentInputEditorInfo !== editor) throw ScreenChanged()
-        connection.setSelection(startAbs, endAbs)
-        val ok = withTimeoutOrNull(1200) {
-            var selected = false
-            while (!selected) {
-                delay(70)
-                val now = connection.sample(256, 256)
-                if (now != null) {
-                    val start = now.offset + minOf(now.selectionStart, now.selectionEnd)
-                    val end = now.offset + maxOf(now.selectionStart, now.selectionEnd)
-                    selected = start == startAbs && end == endAbs
-                }
-            }
-            true
-        } == true
-        if (!ok) throw ManualAction(R.string.body_unverified)
+        selectBodyRangeAbs(source, editor, connection, window.offset + index, window.offset + index + find.length)
     }
+}
+
+/** Up to 2,000 characters, including line breaks, so several paragraphs can be formatted together. */
+internal const val SELECT_TEXT_LIMIT = 2000
+
+/**
+ * Selects everything from [from] through [to] in the body, across paragraph and line breaks,
+ * so a toolbar format (for example 인용구) applies to all of those lines at once.
+ */
+@RequiresApi(33)
+internal suspend fun AgentAccessibilityService.selectBodyRange(source: Observation, from: String, to: String) {
+    if (from.isEmpty() || to.isEmpty() || from.length > 200 || to.length > 200) throw ManualAction(R.string.edit_not_found)
+    withCursorConnection(source) { ready ->
+        val editor = ready.editor
+        val connection = ready.connection
+        if (!source.safeEditorChrome()) throw ScreenChanged()
+        val window = connection.getSurroundingText(4000, 4000, 0) ?: throw ManualAction(R.string.body_unverified)
+        if (window.offset < 0) throw ManualAction(R.string.body_unverified)
+        val text = window.text.toString()
+        val startIndex = text.indexOf(from)
+        if (startIndex < 0) throw ManualAction(R.string.edit_not_found)
+        val endIndex = text.indexOf(to, startIndex + from.length)
+        if (endIndex < 0) throw ManualAction(R.string.edit_not_found)
+        selectBodyRangeAbs(source, editor, connection, window.offset + startIndex, window.offset + endIndex + to.length)
+    }
+}
+
+@RequiresApi(33)
+private suspend fun AgentAccessibilityService.selectBodyRangeAbs(
+    source: Observation, editor: android.view.inputmethod.EditorInfo,
+    connection: InputMethod.AccessibilityInputConnection, startAbs: Int, endAbs: Int
+) {
+    unlocked()
+    val root = rootInActiveWindow ?: throw ScreenChanged()
+    if (root.windowId != source.window || root.packageName?.toString() != source.pkg ||
+        inputMethod?.currentInputEditorInfo !== editor) throw ScreenChanged()
+    connection.setSelection(startAbs, endAbs)
+    val ok = withTimeoutOrNull(1200) {
+        var selected = false
+        while (!selected) {
+            delay(70)
+            val now = connection.sample(256, 256)
+            if (now != null) {
+                val start = now.offset + minOf(now.selectionStart, now.selectionEnd)
+                val end = now.offset + maxOf(now.selectionStart, now.selectionEnd)
+                selected = start == startAbs && end == endAbs
+            }
+        }
+        true
+    } == true
+    if (!ok) throw ManualAction(R.string.body_unverified)
 }

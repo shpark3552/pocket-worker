@@ -48,7 +48,10 @@ data class Observation(val id: String, val pkg: String, val window: Int, val bod
                        val ownerConfirmation: Boolean = true,
                        // Other visible windows of the same app (popup menus, floating editor toolbars) walked
                        // with this observation, and the layer of each walked window keyed by path prefix.
-                       val auxiliaryWindows: Set<Int> = emptySet(), val windowOrder: Map<String, Int> = emptyMap()) {
+                       val auxiliaryWindows: Set<Int> = emptySet(), val windowOrder: Map<String, Int> = emptyMap(),
+                       // Node paths that sit inside a WebView subtree. A click on web content is sent as a
+                       // touch at the same spot instead of ACTION_CLICK, which can wait on the page load.
+                       val webPaths: Set<String> = emptySet()) {
     internal val bodyAnchor by lazy { findBodyAnchor() }
     internal var previousCursorBody: CursorBody? = null
     internal val cursorBody by lazy { findCursorBody() }
@@ -82,6 +85,21 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
         internal const val GESTURE_RESULT_TIMEOUT_MS = 4_000L
         // takeScreenshot can also stay silent while the display is busy; never wait indefinitely.
         internal const val SCREENSHOT_TIMEOUT_MS = 5_000L
+        // AccessibilityNodeInfo.performAction is a synchronous call into the app. A WebView that is
+        // loading a page can hold it for minutes; a click waits this long and then reads the screen again.
+        internal const val NODE_ACTION_TIMEOUT_MS = 6_000L
+    }
+    // node actions run here so a call that never returns cannot hold the service main thread
+    private val nodeActionExecutor = java.util.concurrent.Executors.newCachedThreadPool { r ->
+        Thread(r, "pocket-worker-node-action").apply { isDaemon = true }
+    }
+    internal suspend fun nodeAction(block: () -> Boolean): Boolean? {
+        val future = nodeActionExecutor.submit(java.util.concurrent.Callable { block() })
+        return withContext(Dispatchers.IO) {
+            try { future.get(NODE_ACTION_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS) }
+            catch (_: java.util.concurrent.TimeoutException) { future.cancel(true); null }
+            catch (_: java.util.concurrent.ExecutionException) { null }
+        }
     }
     internal val workerDisplay by lazy { WorkerDisplay(this) }
     private val store by lazy { dev.pocketworker.agent.core.SecureStore(this) }
@@ -271,6 +289,7 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
         val nodes = JSONArray()
         val rows = mutableMapOf<String, String>()
         val order = mutableMapOf<String,Int>()
+        val webPaths = mutableSetOf<String>()
         val panes = mutableListOf(root.className?.toString().orEmpty())
         val screen = Rect().also(root::getBoundsInScreen)
         val directPhone = phoneScope && phoneOperator
@@ -280,10 +299,13 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
         class Walk(val maxVisited: Int, val maxNodes: Int, val maxChars: Int) {
             var visited = 0; var counted = 0; var chars = 0; var truncated = false
         }
-        fun walk(n: AccessibilityNodeInfo, path: String, depth: Int, itemRoot: String?, budget: Walk) {
+        fun walk(n: AccessibilityNodeInfo, path: String, depth: Int, itemRoot: String?, budget: Walk, insideWeb: Boolean = false) {
             if (++budget.visited > budget.maxVisited || budget.counted >= budget.maxNodes || budget.chars >= budget.maxChars || depth > 25) { budget.truncated = true; return }
             if (Build.VERSION.SDK_INT < 33 && !n.refresh()) { budget.truncated = true; return }
             if (!n.isVisibleToUser) return
+            val className = n.className?.toString().orEmpty()
+            val web = insideWeb || className == "android.webkit.WebView" || className.endsWith(".WebView")
+            if (web) webPaths.add(path)
             if (n.drawingOrder>0) order[path]=n.drawingOrder
             val row = if (n.collectionItemInfo != null) path else itemRoot
             n.paneTitle?.let { panes.add(it.toString()) }
@@ -316,7 +338,7 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
             for (i in 0 until n.childCount) {
                 if (budget.visited >= budget.maxVisited || budget.counted >= budget.maxNodes || budget.chars >= budget.maxChars) { budget.truncated = true; break }
                 val childPath = "$path.$i"
-                n.getChild(i)?.let { walk(it, childPath, depth + 1, if (collection) childPath else row, budget) }
+                n.getChild(i)?.let { walk(it, childPath, depth + 1, if (collection) childPath else row, budget, web) }
             }
         }
         val mainWalk = Walk(maxVisited, maxNodes, maxChars)
@@ -353,7 +375,7 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
         if (directPhone && truncated && Build.VERSION.SDK_INT>=33 && auxiliarySafe && safePreviewWindow(root,pkg)) body.put("previewChecked",true)
         val fingerprint = hash(pkg + "|" + root.windowId + "|" + screen.flattenToString() + "|" + panes + "|" + nodes + "|" + order + "|" + windowOrder + "|" + auxiliaryWindows.sorted())
         return Observation(observationId, pkg, root.windowId, body, fingerprint, byId, rows, panes, order, directPhone,
-            ownerConfirmation = !directPhone || store.ownerConfirmation, auxiliaryWindows = auxiliaryWindows, windowOrder = windowOrder).also { observed ->
+            ownerConfirmation = !directPhone || store.ownerConfirmation, auxiliaryWindows = auxiliaryWindows, windowOrder = windowOrder, webPaths = webPaths).also { observed ->
             if (directPhone) {
                 observed.previousCursorBody = previousBody?.takeIf { it.title.windowId == root.windowId && it.title.packageName?.toString() == pkg }
                 lastCursorBody = observed.cursorBody
@@ -381,7 +403,7 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
             if (!phoneOperator || o.cursorBody == null || o.operatorNeedsOwner(action, null)) throw ScreenChanged()
             return null
         }
-        if (type in setOf("DELETE_CHARS", "REPLACE_TEXT", "KEY", "MOVE_CURSOR", "SELECT_TEXT")) {
+        if (type in setOf("DELETE_CHARS", "REPLACE_TEXT", "KEY", "MOVE_CURSOR", "SELECT_TEXT", "SELECT_RANGE")) {
             if (!phoneOperator || o.cursorBody == null || o.operatorNeedsOwner(action, null)) throw ScreenChanged()
             return null
         }
@@ -577,15 +599,26 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
                 val (view, button) = checkedControl()
                 val n = liveTarget(view, button.id)
                 approval?.verify(true, button.label)
-                beforeTap()
-                if (!n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                    if (approval != null) throw StaleApproval()
-                    val (last, retry) = checkedControl()
-                    val target = liveTarget(last, retry.id)
-                    if (target != n || last.body.optBoolean("truncated") || !target.isClickable) changed()
-                    val point = visiblePoint(last.window, target.screenBounds()) ?: changed()
-                    if (!last.clearPoint(retry.id, point.x, point.y)) changed()
+                if (view.inWebView(button.id)) {
+                    // A link inside a WebView (NAVER Npay 전체메뉴 etc.) starts a page load, and the app can
+                    // leave ACTION_CLICK unanswered while it loads. A touch at the same spot is what a
+                    // finger does, returns at once and is bounded by the gesture timeout.
+                    val point = visiblePoint(n.windowId, n.screenBounds()) ?: changed()
+                    if (!view.clearPoint(button.id, point.x, point.y)) changed()
                     gesture(Path().apply { moveTo(point.x.toFloat(), point.y.toFloat()) }, 75, beforeTap)
+                } else {
+                    beforeTap()
+                    val answered = nodeAction { n.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
+                    if (answered == null) throw ManualAction(R.string.node_action_unanswered)
+                    if (!answered) {
+                        if (approval != null) throw StaleApproval()
+                        val (last, retry) = checkedControl()
+                        val target = liveTarget(last, retry.id)
+                        if (target != n || last.body.optBoolean("truncated") || !target.isClickable) changed()
+                        val point = visiblePoint(last.window, target.screenBounds()) ?: changed()
+                        if (!last.clearPoint(retry.id, point.x, point.y)) changed()
+                        gesture(Path().apply { moveTo(point.x.toFloat(), point.y.toFloat()) }, 75, beforeTap)
+                    }
                 }
             }
             "POINTER_TAP" -> {
@@ -624,6 +657,10 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
             "SELECT_TEXT" -> {
                 if (!phoneOperator || Build.VERSION.SDK_INT < 33 || !currentView.sameCursorComposer(o, true)) changed()
                 selectBodyPhrase(currentView, live.getString("find"))
+            }
+            "SELECT_RANGE" -> {
+                if (!phoneOperator || Build.VERSION.SDK_INT < 33 || !currentView.sameCursorComposer(o, true)) changed()
+                selectBodyRange(currentView, live.getString("from"), live.getString("to"))
             }
             "TYPE" -> {
                 val requestedId=intendedNodeId(live,currentView) ?: changed()

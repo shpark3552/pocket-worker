@@ -68,6 +68,7 @@ internal class PointerLayout private constructor(
             var visited = 0
             val composer = view.allowsPublishConfirmation()
             val confirm = view.confirmPrompts()
+            val draftDelete = view.draftDeleteScreen()
             fun visit(node: AccessibilityNodeInfo, path: String, parentButton: Rect?, parentReward: Boolean, depth: Int, parentRow: Rect?): Boolean {
                 if (++visited > 2400 || depth > 52 || node.packageName?.toString() != view.pkg) return false
                 if (!node.isVisibleToUser) return true
@@ -92,7 +93,7 @@ internal class PointerLayout private constructor(
                             if (s.isNotBlank()) captions.add(bounds to s.toString())
                         }
                     }
-                    val risk = node.controlRisk(composer, confirm, reward)
+                    val risk = node.controlRisk(composer, confirm, reward, draftDelete)
                     val bottom = bounds.centerY() >= window.top + window.height() * 4 / 5
                     val name = label ?: if (startsButton) view.clickControl(path)?.label else null
                     val dismiss = ordinaryNavigation(name, resource, bottom = false)

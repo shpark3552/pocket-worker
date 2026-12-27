@@ -15,6 +15,10 @@ export function directControls(send,serverNow,readPreview) {
     const min=Math.ceil(left/60000);
     return min>=1 ? text(`${min} min left to act`,`남은 시간 ${min}분`) : text(`${Math.max(1,Math.ceil(left/1000))} sec left to act`,`남은 시간 ${Math.max(1,Math.ceil(left/1000))}초`);
   }
+  // A direct session without a deadline keeps every screen turn open: it ends only when the owner stops it.
+  function turnTime(expiresAt) {
+    return expiresAt ? turnRemaining(expiresAt) : text("no time limit · stop manually","시간 제한 없음 · 수동 종료");
+  }
   function button(label,fn,container=controls) {
     const b=document.createElement("button");b.type="button";b.textContent=label;b.onclick=fn;container.append(b);return b;
   }
@@ -57,7 +61,7 @@ export function directControls(send,serverNow,readPreview) {
     };
     update();
   }
-  return function render(job,app,busy,phone,keyTools=false) {
+  return function render(job,app,busy,phone,keyTools=false,rangeTools=false) {
     locked=busy;
     panel.hidden=!app && !phone;document.getElementById("shared-app").textContent=phone?text("Spare phone","공기계"):app||"";
     const turn=job?.state==="RUNNING" && job.directTurn && (job.directTurn.expiresAt===null || Date.parse(job.directTurn.expiresAt)>serverNow())?job.directTurn:null;
@@ -66,7 +70,7 @@ export function directControls(send,serverNow,readPreview) {
         turn.retryBodyTurnId!==pendingBody.turn && turn.replacesTurnId!==pendingBody.turn))) pendingBody=null;
     if (turn && pendingBody) pendingBody.turn=turn.turnId;
     let hint=text("Open direct control to see the phone screen.","직접 제어를 열면 공기계 화면이 표시돼요.");
-    if(turn)hint="CURRENT_SCREEN · "+(turn.inApp ? turn.currentApp||app : text("Choose an app to open","열 앱을 선택하세요"))+(turn.expiresAt?" · "+turnRemaining(turn.expiresAt):"");
+    if(turn)hint="CURRENT_SCREEN · "+(turn.inApp ? turn.currentApp||app : text("Choose an app to open","열 앱을 선택하세요"))+" · "+turnTime(turn.expiresAt);
     else if(job)hint=job.display_status||text("Reading the phone screen…","공기계 화면을 읽고 있어요.");
     if(job?.state==="DEVICE_LOCKED") hint+=" "+text("Wake and unlock the spare phone, then refresh its status.", "공기계 화면을 켜고 잠금을 해제한 뒤 상태를 새로고침하세요.");
     if (turn?.inspectBodyTurnId && job.display_status) hint=job.display_status;
@@ -149,13 +153,24 @@ export function directControls(send,serverNow,readPreview) {
                   nextPreviewAt=performance.now()+1550;
                   return readPreview(job.commandId,turn.turnId);
                 };
-                let response;
-                try { response=await request(); }
-                catch(error) {
-                  if(error?.code!=="PREVIEW_BUSY" || !valid())throw error;
+                let response=null, lastError=null;
+                // A single missed capture (a window transition, a busy preview slot) is retried quietly
+                // before the operator is told the picture could not be fetched.
+                for(let attempt=0;attempt<3;attempt++){
+                  const wait=nextPreviewAt-performance.now();
+                  if(wait>0)await new Promise(resolve=>setTimeout(resolve,wait));
+                  if(!valid())return;
                   nextPreviewAt=performance.now()+1550;
-                  response=await request();
+                  try { response=await readPreview(job.commandId,turn.turnId); lastError=null; break; }
+                  catch(error){
+                    lastError=error;
+                    const retryable=!error?.code || ["PREVIEW_BUSY","PREVIEW_UNAVAILABLE","REFRESH_DIRECT_SCREEN"].includes(error.code);
+                    if(!retryable || !valid())break;
+                    if(current===generation && attempt===0 && hint.textContent)hint.textContent=text("Reading the current app picture… Retrying.","현재 앱 화면을 다시 가져오는 중이에요…");
+                    await new Promise(resolve=>setTimeout(resolve,700));
+                  }
                 }
+                if(lastError)throw lastError;
                 if(!valid() || response?.turnId!==turn.turnId)return;
                 const bytes=Uint8Array.from(atob(response.jpeg),c=>c.charCodeAt(0));
                 const previous=url, next=URL.createObjectURL(new Blob([bytes],{type:"image/jpeg"}));
@@ -222,7 +237,25 @@ export function directControls(send,serverNow,readPreview) {
             const box=group(text("Tap on phone","누를 항목"));
             for(const c of taps) {
               const label=taps.filter(other=>other.label===c.label).length>1 ? c.label+" ("+c.id+")" : c.label;
-              button(label,()=>act({type:"CLICK",nodeId:c.id}),box).dataset.nodeId=c.id;
+              const b=button(label,()=>act({type:"CLICK",nodeId:c.id}),box);b.dataset.nodeId=c.id;
+              // 취소 in an editor leaves to the feed without the save dialog and drops the edits.
+              // Ask for one more press, and point to the 저장 button at the bottom right.
+              const cancelLabel=/^(?:취소|작성\s*취소|글\s*쓰기\s*취소|나가기|cancel|discard(?:\s+draft)?|cancel\s+(?:writing|post|editing))$/i;
+              if(turn.editText && cancelLabel.test(c.label.trim())) {
+                let armed=false, timer=null;
+                const original=b.textContent;
+                b.onclick=()=>{
+                  if(locked)return;
+                  if(!armed){
+                    armed=true;b.dataset.cancelWarning="1";
+                    b.textContent=text("Press again to leave without saving · Save is “저장” at bottom right","한 번 더 누르면 저장 없이 나갑니다 · 저장은 하단 우측 ‘저장’");
+                    timer=setTimeout(()=>{armed=false;delete b.dataset.cancelWarning;b.textContent=original;},6000);
+                    return;
+                  }
+                  clearTimeout(timer);armed=false;delete b.dataset.cancelWarning;b.textContent=original;
+                  act({type:"CLICK",nodeId:c.id});
+                };
+              }
             }
           }
           for(const c of turn.controls.filter(c=>c.kind==="field")){
@@ -249,7 +282,7 @@ export function directControls(send,serverNow,readPreview) {
           if(turn.editText) {
             const box=group(text("Fix text at the cursor","커서 위치의 글 고치기"));
             const note=document.createElement("p");
-            note.textContent=text("Type a phrase in “Text to find”, then move the cursor before or after it, or select it for a toolbar format. The key buttons press Enter, Backspace, Delete and the arrow keys at the cursor; “Fix text at the cursor” changes only the text right before the cursor. While editing, 취소 can leave the editor without showing the save dialog — check “임시 저장된 글” before leaving.","‘찾을 문구’에 문장을 넣고 커서 옮기기·문구 선택으로 그 위치를 잡으세요. 키 버튼은 커서 자리에서 Enter·백스페이스·삭제·방향키를 누릅니다. ‘커서 앞 N글자 지우기·찾아 바꾸기’는 커서 바로 앞의 글자만 바꿉니다. 편집 중 ‘취소’는 임시저장 대화상자 없이 바로 나갈 수 있으니 나가기 전에 ‘임시 저장된 글’을 확인하세요.");
+            note.textContent=text("Type a phrase in “Text to find”, then move the cursor before or after it, or select it for a toolbar format. The key buttons press Enter, Backspace, Delete and the arrow keys at the cursor; “Fix text at the cursor” changes only the text right before the cursor. The picture is what confirms a selection before formatting. Saving: tap “저장” (Save) at the bottom right of the editor — the top-left 취소 leaves to the feed without the save dialog and drops the edits, so this page asks twice before pressing 취소. Never press 등록/발행 here.","‘찾을 문구’에 문장을 넣고 커서 옮기기·문구 선택으로 그 위치를 잡으세요. 키 버튼은 커서 자리에서 Enter·백스페이스·삭제·방향키를 누릅니다. ‘커서 앞 N글자 지우기·찾아 바꾸기’는 커서 바로 앞의 글자만 바꿉니다. 저장은 편집기 하단 오른쪽 ‘저장’을 탭하세요. 상단 ‘취소’는 대화상자 없이 피드로 나가며 편집분이 사라져요 — 이 페이지는 ‘취소’를 누르면 한 번 더 확인합니다. ‘등록·발행’은 여기서 누르지 않습니다.");
             box.append(note);
             const countLabel=document.createElement("label"),count=document.createElement("input");
             countLabel.textContent=text("Characters to delete (1–200)","지울 글자 수 (1~200)");
@@ -284,6 +317,29 @@ export function directControls(send,serverNow,readPreview) {
               button(text("Select phrase","문구 선택"),()=>{if(!find.value){find.focus();return;}act({type:"SELECT_TEXT",find:find.value});},moveRow);
               box.append(moveRow);
             }
+            if(rangeTools){
+              const multiLabel=document.createElement("label"),multi=document.createElement("textarea");
+              multiLabel.textContent=text("Lines to select — several paragraphs, up to 2,000 characters, line breaks as they are","여러 줄 문구 선택 (문단 여러 개 · 2,000자까지 · 줄바꿈 그대로)");
+              multi.maxLength=2000;multi.rows=3;
+              multiLabel.append(multi);box.append(multiLabel);
+              button(text("Select all those lines","여러 줄 문구 선택"),()=>{if(!multi.value.trim()){multi.focus();return;}act({type:"SELECT_TEXT",find:multi.value});},box);
+              const fromLabel=document.createElement("label"),from=document.createElement("input");
+              fromLabel.textContent=text("Start phrase (first line of the selection)","시작 문구 (선택 시작 줄)");
+              from.type="text";from.maxLength=200;
+              fromLabel.append(from);box.append(fromLabel);
+              const toLabel=document.createElement("label"),to=document.createElement("input");
+              toLabel.textContent=text("End phrase (last line of the selection)","끝 문구 (선택 끝 줄)");
+              to.type="text";to.maxLength=200;
+              toLabel.append(to);box.append(toLabel);
+              button(text("Select from start phrase to end phrase","시작~끝 문구 범위 선택"),()=>{
+                if(!from.value.trim()){from.focus();return;}
+                if(!to.value.trim()){to.focus();return;}
+                act({type:"SELECT_RANGE",from:from.value,to:to.value});
+              },box);
+              const multiNote=document.createElement("p");
+              multiNote.textContent=text("Select several lines at once, then tap the toolbar format (for example 인용구) — it applies to all of the selected lines.","여러 줄을 한 번에 선택한 뒤 도구막대의 서식(예: 인용구)을 누르면 선택한 모든 줄에 적용돼요.");
+              box.append(multiNote);
+            }
           }
           if(turn.enterKey)button(text("Send Enter / Go / Search","Enter · 이동 · 검색 보내기"),()=>act({type:"ENTER"}));
           const nav=group(text("Navigate","화면 이동"));
@@ -298,7 +354,7 @@ export function directControls(send,serverNow,readPreview) {
           button(text("Open app","앱 열기"),()=>{if(input.value.trim())act({type:"OPEN_APP",name:input.value.trim()});},box);
         }
         button(text("Read phone screen again","현재 화면 다시 읽기"),()=>act({type:"REFRESH"}));
-        button(job.persistentDirect?text("Mark task complete","현재 작업 완료"):text("Finish direct control","직접 제어 완료"),()=>act({type:"DONE",result:job.persistentDirect?text("Task complete.","현재 작업을 마쳤어요."):text("Direct control finished.","직접 제어를 마쳤어요.")}));
+        button(job.persistentDirect && !job.unlimited ? text("Mark task complete","현재 작업 완료") : text("Finish direct control","직접 제어 완료"),()=>act({type:"DONE",result:job.persistentDirect && !job.unlimited ? text("Task complete.","현재 작업을 마쳤어요.") : text("Direct control finished.","직접 제어를 마쳤어요.")}));
       }
     }
     for(const element of controls.querySelectorAll("button, textarea"))element.disabled=busy || element.hasAttribute("data-over-limit");

@@ -102,6 +102,18 @@ internal fun Observation.clearCenter(id: String): Boolean {
 // of the same app that was walked with the observation. A window with a higher layer draws above.
 private fun windowPrefix(path: String) = path.substringBefore('.')
 
+// True when the node or one of its ancestors is a WebView node of the walked tree.
+internal fun Observation.inWebView(id: String): Boolean {
+    if (webPaths.isEmpty()) return false
+    var cut = id
+    while (true) {
+        if (cut in webPaths) return true
+        val dot = cut.lastIndexOf('.')
+        if (dot < 0) return false
+        cut = cut.substring(0, dot)
+    }
+}
+
 private fun Observation.drawsAbove(id: String, other: String): Boolean {
     val here = windowPrefix(id)
     val there = windowPrefix(other)
@@ -143,7 +155,7 @@ internal fun revalidateAction(action: JSONObject, before: Observation, now: Obse
     val type = action.getString("type")
     if (type == "LAUNCH_APP") return action
     if (before.pkg.isEmpty() || before.pkg != now.pkg || before.window != now.window) throw ScreenChanged()
-    if (type in setOf("TYPE_BODY", "DELETE_CHARS", "REPLACE_TEXT", "KEY", "MOVE_CURSOR", "SELECT_TEXT")) {
+    if (type in setOf("TYPE_BODY", "DELETE_CHARS", "REPLACE_TEXT", "KEY", "MOVE_CURSOR", "SELECT_TEXT", "SELECT_RANGE")) {
         if (now.cursorBody == null || !now.sameCursorComposer(before, true)) throw ScreenChanged()
         return action
     }

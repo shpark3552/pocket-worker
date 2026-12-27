@@ -37,6 +37,9 @@ object NetworkPolicy {
         return random.nextLong(maxOf(2000,ceiling / 2),ceiling + 1)
     }
     fun poll(unchanged: Int, hint: Int): Long = 1000L * maxOf(hint.coerceIn(15,60), when (unchanged) { 0 -> 15; 1 -> 30; else -> 60 })
+    // A socket the relay closed on purpose (a stale token, or our own newer socket taking over a
+    // half-open one) is reopened at once with a fresh token instead of waiting out the backoff.
+    fun quickReconnect(random: Random = Random.Default): Long = random.nextLong(300, 900)
 }
 
 private class CredentialRenewed : IOException()
@@ -100,7 +103,7 @@ internal class RelayClient(private val api: RelayApi, private val role: String =
     private fun request(url: String, token: String) = Request.Builder().url(url).apply {
         if (role == "worker") {
             header("X-Pocket-Version", BuildConfig.VERSION_NAME)
-            header("X-Pocket-Direct-Steps", "200")
+            header("X-Pocket-Direct-Steps", "2000")
             for (feature in listOf("Direct", "Phone-Control", "Operator", "Resume", "Persistent", "Editor")) {
                 header("X-Pocket-" + feature, "1")
             }
@@ -135,6 +138,7 @@ internal class RelayClient(private val api: RelayApi, private val role: String =
             var stage = "AUTH"
             state(false, if (rejected != null) RelayIssue.REFRESH else null)
             log("$tag WS $url")
+            var quick = false
             val backoff = try {
                 token = api.access(role, origin, rejectedToken = rejected)
                 rejected = null
@@ -227,6 +231,7 @@ internal class RelayClient(private val api: RelayApi, private val role: String =
                         // often our own previous connection that was still half open. Reconnect with a
                         // fresh token after the short backoff instead of pausing until someone opens the app.
                         rejected = token
+                        quick = true
                         log("$tag SOCKET close=4001 replaced; reconnecting")
                     }
                     status == 401 || status == 403 -> {
@@ -245,6 +250,7 @@ internal class RelayClient(private val api: RelayApi, private val role: String =
                         // phone slept, or a newer connection replaced it). A fresh token and the short
                         // backoff bring the worker back online without waking anyone up.
                         rejected = token
+                        quick = true
                         log("$tag SOCKET close=1008 session ended; refreshing and reconnecting")
                     }
                     status != null && (status in 300..399 || status in listOf(400,404,405,426)) ->
@@ -253,7 +259,7 @@ internal class RelayClient(private val api: RelayApi, private val role: String =
                 state(false, RelayDiagnostics.transient(e))
                 retryAfter
             }
-            val wait = maxOf(backoff, NetworkPolicy.reconnect(attempt++))
+            val wait = maxOf(backoff, if (quick) NetworkPolicy.quickReconnect() else NetworkPolicy.reconnect(attempt++))
             log(tr(R.string.retry_in, (wait + 999) / 1000))
             if (network == null || backoff > 0) delay(wait)
             else withTimeoutOrNull(wait) { network.first { it != path } }

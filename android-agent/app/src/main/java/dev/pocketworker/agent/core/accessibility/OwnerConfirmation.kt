@@ -199,12 +199,35 @@ internal fun isBlogContentScreen(pkg: String, labels: List<String>, guarded: Boo
                                 content: Boolean = labels.any { it.length >= 12 && isBlogContentLabel(it) }): Boolean =
     pkg == BLOG_APP_PACKAGE && !guarded && labels.none(::isExecutionButton) && content
 
+// The Naver Blog temporary-draft list has a 선택 삭제 button that removes the ticked drafts (and can
+// then ask a short 삭제하시겠습니까? confirmation). The owner asked for this one cleanup action to be
+// allowed. The exception covers only those labels, only inside the Naver Blog app, only on a screen
+// that lists temporary drafts (작성중 · 임시 저장) and without any payment word. Every other
+// 삭제/결제/등록/발행/주문/송금/이체/구매 label stays protected exactly as before.
+private val draftDeleteLabels = Regex("""^(?:선택삭제(?:영역|버튼)?|삭제|삭제하기|확인|확인하기)$""")
+internal fun isDraftDeleteLabel(label: String) = draftDeleteLabels.matches(label.compact())
+internal fun isDraftDeletePrimary(label: String) = Regex("""^선택삭제(?:영역|버튼)?$""").matches(label.compact())
+internal val draftListCue = Regex("""임시\s*저장|임시\s*글|임시\s*초안|작성\s*중|작성중|draft""", RegexOption.IGNORE_CASE)
+internal val draftDeletePrompt = Regex("""(?:삭제|지우)[^.\n]{0,24}(?:하시겠|할까요|하겠습니까|됩니다|복구할\s*수\s*없|복구가\s*안|진행할까요)|(?:정말|계속)\s*(?:삭제|지울)""")
+private val draftDeletePayment = Regex("""결제|송금|이체|출금|입금|충전|구매|주문|계좌|카드\s*번호""", RegexOption.IGNORE_CASE)
+internal fun isDraftDeleteScreen(pkg: String, texts: List<String>): Boolean {
+    if (pkg != BLOG_APP_PACKAGE) return false
+    val labels = texts.map { it.buttonCaption() }
+    if (labels.none(::isDraftDeleteLabel)) return false
+    if (!texts.any { draftListCue.containsMatchIn(it) }) return false
+    if (texts.any(::isTransactionTitle)) return false
+    if (texts.any { draftDeletePayment.containsMatchIn(it) }) return false
+    // 선택 삭제 itself is enough on the draft list; a bare 삭제/확인 needs the delete confirmation prompt.
+    return labels.any(::isDraftDeletePrimary) || texts.any { draftDeletePrompt.containsMatchIn(it) }
+}
+
 internal enum class ControlRisk { OFFER, READOUT, AMOUNT, INCOMPLETE, PROMPT, PROTECTED }
 
 internal fun buttonRisk(
-    label: String, confirm: Boolean, rewardGroup: Boolean = false, publishing: Boolean = false
+    label: String, confirm: Boolean, rewardGroup: Boolean = false, publishing: Boolean = false, allowDraftDelete: Boolean = false
 ): ControlRisk? {
     val text = label.buttonCaption()
+    if (allowDraftDelete && isDraftDeleteLabel(text)) return null
     if (isRewardAction(text) || rewardGroup && rewardAmount.matches(text.compact())) return null
     val short = text.takeIf { it.length <= 120 }?.compact()
     if (short != null) promotionRisk(text,short)?.let { return it }

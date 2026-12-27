@@ -417,13 +417,16 @@
     <string name="direct_enter">Sent the focused editor’s keyboard action.</string>
     <string name="direct_gesture_timeout">The phone did not confirm the action in time. The current screen was read again.</string>
     <string name="direct_action_timeout">The action did not answer in time, so the current screen was read again. Nothing was typed or tapped yet.</string>
+    <string name="node_action_unanswered">The button did not answer in time.</string>
+    <string name="direct_action_unanswered">The button did not answer in time, so the current screen was read again. Check whether it took effect before continuing.</string>
     <string name="direct_delete">Deleting characters before the post body cursor.</string>
     <string name="direct_replace">Replacing the phrase before the post body cursor.</string>
     <string name="direct_key">Pressing a key at the post body cursor.</string>
     <string name="direct_move">Moving the post body cursor to the phrase.</string>
     <string name="direct_select">Selecting a phrase in the post body.</string>
+    <string name="direct_select_range">Selecting from the start phrase to the end phrase in the post body.</string>
     <string name="edit_not_found">The phrase to replace is not right before the cursor. No text was changed. Place the cursor just after the phrase and try again.</string>
-    <string name="direct_edit_not_found">The phrase was not found in the cursor paragraph, so nothing was changed. Tap the paragraph that holds the phrase and try again.</string>
+    <string name="direct_edit_not_found">The phrase was not found in the visible post body, so nothing was changed. Tap the paragraph (or the lines) that hold the phrase and try again.</string>
     <string name="update_channel">App updates</string>
     <string name="update_available">New version (%1$s) is ready</string>
     <string name="update_available_hint">One tap downloads it and opens the Android update screen. Only Android\'s final “update” confirmation is left to you.</string>

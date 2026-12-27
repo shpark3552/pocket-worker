@@ -43,13 +43,18 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
     private val held = mutableListOf<JSONObject>()
     @Volatile private var cancelled = false
     @Volatile private var takingAction = false
+    // Set when the socket dropped while this engine was stuck in a blocking action and the service
+    // stopped waiting for it. A late exit must not release the apps of the resumed session.
+    @Volatile var abandoned = false
     private val directApp = command.optString("directApp").takeIf { it.isNotBlank() }
     private val phoneControl = command.optString("controlScope") == "phone"
     private val phoneOperator = phoneControl && command.optBoolean("operator")
     private val isDirect = phoneControl || directApp != null
-    private val stepLimit = command.optInt("stepLimit").let { if (isDirect && it in setOf(20, 50, 200)) it else 20 }
+    private val stepLimit = command.optInt("stepLimit").let { if (isDirect && it in setOf(20, 50, 200, 2000)) it else 20 }
     private val directSession = isDirect && command.optBoolean("directSession")
     val persistentDirect = directSession && phoneOperator && command.optBoolean("persistentDirect")
+    // A personal direct session with no time limit ends on 완료 (DONE) as well as 직접 제어 중지.
+    private val finishOnDone = persistentDirect && command.optBoolean("finishOnDone")
     private val end: Long? = if (persistentDirect && command.has("deadline") && command.isNull("deadline")) null
         else Instant.parse(command.getString("deadline")).toEpochMilli()
     // How long the phone should stay awake for this job: a direct session runs for an hour, not 15 minutes.
@@ -188,7 +193,7 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
         val raw = choice.getJSONObject("action")
         if (blockedPreview != null && raw.optString("type") !in setOf("REFRESH","DONE")) throw ScreenChanged()
         pictureTap = raw.optString("type") == "POINTER_TAP"
-        lastBodyTurn = view.id.takeIf { raw.optString("type") in setOf("TYPE_BODY","TYPE_AT_POINT","DELETE_CHARS","REPLACE_TEXT","KEY","MOVE_CURSOR","SELECT_TEXT") }
+        lastBodyTurn = view.id.takeIf { raw.optString("type") in setOf("TYPE_BODY","TYPE_AT_POINT","DELETE_CHARS","REPLACE_TEXT","KEY","MOVE_CURSOR","SELECT_TEXT","SELECT_RANGE") }
         if (raw.optString("type")=="ENTER") {
             require(screen.optBoolean("enterKey"))
             return JSONObject().put("type","ENTER").put("display_status",t(R.string.direct_enter))
@@ -244,7 +249,8 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
             "KEY" -> isDirect && phoneOperator && keys == setOf("type", "key") && a.optString("key") in CURSOR_KEYS
             "MOVE_CURSOR" -> isDirect && phoneOperator && text("find", 200) &&
                 (keys == setOf("type", "find") || keys == setOf("type", "find", "before") && a.opt("before") == true)
-            "SELECT_TEXT" -> isDirect && phoneOperator && keys == setOf("type", "find") && text("find", 200)
+            "SELECT_TEXT" -> isDirect && phoneOperator && keys == setOf("type", "find") && text("find", 2000)
+            "SELECT_RANGE" -> isDirect && phoneOperator && keys == setOf("type", "from", "to") && text("from", 200) && text("to", 200)
             "POINTER_TAP" -> point && keys==setOf("type","x","y","previewId")
             "TYPE" -> keys == setOf("type","text","nodeId") && text("text",8000) && text("nodeId",160)
             "SCROLL" -> keys == setOf("type","dir") && a.optString("dir") in listOf("UP","DOWN","LEFT","RIGHT")
@@ -294,6 +300,16 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
     }
 
     private suspend fun handleManualAction(e: ManualAction): Boolean {
+        if (directSession && e.resource == R.string.node_action_unanswered) {
+            // The button action was handed to the app but never answered in time (for example a
+            // WebView still loading). Nothing is retried automatically: the current screen is read
+            // again so the operator can see whether it took effect and choose the next step.
+            takingAction = false
+            lastBodyTurn = null
+            ledger("observing")
+            directRetryHint = t(R.string.direct_action_unanswered)
+            return true
+        }
         if (directSession && tapSubmitted) {
             report("OUTCOME_UNKNOWN",t(R.string.tap_unconfirmed))
             ledger("done")
@@ -482,14 +498,14 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
                     // scrolls and toolbar taps. Only repeated non-editing actions count there, with a
                     // higher threshold, so one long draft can continue in a single session.
                     val editing = type in setOf("TYPE_BODY", "TYPE_AT_POINT", "TYPE", "DELETE_CHARS", "REPLACE_TEXT",
-                        "KEY", "MOVE_CURSOR", "SELECT_TEXT", "POINTER_TAP", "ENTER", "SCROLL", "REFRESH", "WAIT")
+                        "KEY", "MOVE_CURSOR", "SELECT_TEXT", "SELECT_RANGE", "POINTER_TAP", "ENTER", "SCROLL", "REFRESH", "WAIT")
                     val relaxed = directSession && phoneOperator
                     repeats = if (signature == previous && !(relaxed && editing)) repeats + 1 else 0
                     previous = signature
                     if (!persistentDirect) check(repeats < if (relaxed) 12 else 3) { t(R.string.repeating) }
                     when (type) {
                         "DONE" -> {
-                            if (persistentDirect) {
+                            if (persistentDirect && !finishOnDone) {
                                 report("RUNNING", action.getString("result"))
                             } else {
                                 report("DONE",description,result=action.getString("result"))
@@ -613,7 +629,7 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
             val reason = if (e is HttpFailure && e.status == 429) t(R.string.model_limit) else (e.message ?: t(R.string.run_error))
             report(if (takingAction) "OUTCOME_UNKNOWN" else "FAILED",reason.take(180),ack=false)
         } finally {
-            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { device()?.releaseApps(id) }
+            if (!abandoned) kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { device()?.releaseApps(id) }
         }
     }
 }

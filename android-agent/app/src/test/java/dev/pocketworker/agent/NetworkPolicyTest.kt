@@ -40,4 +40,12 @@ class NetworkPolicyTest {
         for (attempt in 0..20) assertTrue(NetworkPolicy.reconnect(attempt,rng) <= NetworkPolicy.MAX_RECONNECT)
         assertTrue(NetworkPolicy.MAX_RECONNECT in 30_000L..60_000L)
     }
+    @Test fun aSocketTheRelayClosedOnPurposeComesBackAtOnce() {
+        val rng=Random(5)
+        for (i in 0..50) {
+            val wait=NetworkPolicy.quickReconnect(rng)
+            assertTrue(wait in 300L..899L)
+            assertTrue(wait < NetworkPolicy.reconnect(0,rng))
+        }
+    }
 }

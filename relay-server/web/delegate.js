@@ -156,14 +156,18 @@ const renderControls=directControls((jobId,turnId,action)=>run(async()=>{
     throw e;
   }
 });
-let reconnectTimer=null, reconnectDelay=5000;
+let reconnectTimer=null, reconnectDelay=2000;
 function watchReconnect(){
   const rateWait=retryAt-Date.now();
-  if((!personal && !job?.persistentDirect) || !(job?.reconnecting || job?.persistentDirect && rateWait>0) || document.hidden){clearTimeout(reconnectTimer);reconnectTimer=null;reconnectDelay=5000;return;}
+  // A personal /control page also follows a session that waits for the spare phone to come back
+  // (job.reconnecting), so the resumed screen appears by itself instead of waiting for a click.
+  const scoped=personal || Boolean(job?.persistentDirect);
+  const waiting=Boolean(job?.reconnecting) || Boolean(job?.persistentDirect) && rateWait>0;
+  if(!scoped || !waiting || document.hidden){clearTimeout(reconnectTimer);reconnectTimer=null;reconnectDelay=2000;return;}
   if(reconnectTimer!==null || busy)return;
   const waitingFor=job.commandId;
   reconnectTimer=setTimeout(()=>{
-    reconnectTimer=null;reconnectDelay=Math.min(300000,reconnectDelay*2);
+    reconnectTimer=null;reconnectDelay=Math.min(10000,Math.max(2000,reconnectDelay+2000));
     if(!document.hidden && job?.commandId===waitingFor)run(refresh);
   },Math.max(reconnectDelay,rateWait+150));
 }
@@ -174,6 +178,14 @@ function keyToolsAvailable(){
   if(!m)return false;
   const major=Number(m[1]),minor=Number(m[2]),patch=Number(m[3]),beta=Number(m[4]||0);
   return major>0 || minor>1 || (minor===1 && (patch>0 || beta>=39));
+}
+function rangeToolsAvailable(){
+  // Multi-line selections and start-to-end range selections exist from Pocket Worker 0.1.0-beta.44.
+  const version=selectedDevice()?.worker_version||"";
+  const m=/^(\d+)\.(\d+)\.(\d+)(?:-(?:alpha|beta|rc)\.(\d+))?/.exec(version);
+  if(!m)return false;
+  const major=Number(m[1]),minor=Number(m[2]),patch=Number(m[3]),beta=Number(m[4]||0);
+  return major>0 || minor>1 || (minor===1 && (patch>0 || beta>=44));
 }
 function draw(){
   watchReconnect();
@@ -191,7 +203,7 @@ function draw(){
   el("job-id").textContent=job?.commandId||"—";el("job-state").textContent=job?.state==="CANCELLED"?"CANCELED":job?.state||"IDLE";
   const budget=job && !job.persistentDirect ? " / "+(job.stepLimit||20) : "";
   el("progress").textContent=(job?.step||0)+budget+" · "+Math.floor((job?.elapsed_ms||0)/1000)+"s";
-  renderControls(job,app,busy,phone,keyToolsAvailable());
+  renderControls(job,app,busy,phone,keyToolsAvailable(),rangeToolsAvailable());
   el("action").textContent=job?.directTurn?.captureBlocked?el("screen-state").textContent:
     job?.action_pending?t("processing"):job?.display_status||"—";
   el("result").textContent=job?.result||(job && terminal.has(job.state)?job.display_status:"")||"—";

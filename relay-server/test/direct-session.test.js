@@ -340,7 +340,7 @@ test("cursor text edit actions are bounded", async ()=>{
   assert.throws(()=>readAction({type:"MOVE_CURSOR",find:""}));
   assert.throws(()=>readAction({type:"MOVE_CURSOR",find:"x",before:false}));
   assert.throws(()=>readAction({type:"SELECT_TEXT",find:"x",before:true}));
-  assert.throws(()=>readAction({type:"SELECT_TEXT",find:"x".repeat(201)}));
+  assert.throws(()=>readAction({type:"SELECT_TEXT",find:"x".repeat(2001)}));
   assert.equal(readAction({type:"TYPE_BODY",text:"가".repeat(4000)}).text.length,4000);
   assert.throws(()=>readAction({type:"TYPE_BODY",text:"가".repeat(4001)}));
 });
@@ -400,4 +400,30 @@ test("a direct session turn stays valid for ten minutes and is capped by the ses
   assert.equal(readTurn(view,now,now+3600000,true,true,false,DIRECT_TURN_TTL).expiresAt,new Date(now+600000).toISOString());
   assert.equal(readTurn(view,now,now+60000,true,true,false,DIRECT_TURN_TTL).expiresAt,new Date(now+60000).toISOString());
   assert.equal(readTurn(view,now,null,true,true,false,DIRECT_TURN_TTL).expiresAt,null);
+});
+
+test("a direct session without a deadline keeps every turn open until the owner stops it", async ()=>{
+  const {readTurn,turnAvailable}=await import("../src/direct-control.js");
+  const now=Date.now(), turnId=randomUUID();
+  const view={turnId,inApp:true,currentApp:"Blog",text:["본문"],controls:[{id:"r.1",label:"저장",kind:"tap"}]};
+  const turn=readTurn(view,now,null,true,true,false,600000);
+  assert.equal(turn.expiresAt,null);
+  assert.equal(turnAvailable(turn, now+12*60*60*1000), true);
+  assert.equal(turnAvailable({turnId,expiresAt:new Date(now-1).toISOString()}, now), false);
+});
+
+test("a selection can span several paragraphs and a range uses start and end phrases", async ()=>{
+  const {readAction,SELECT_TEXT_LIMIT}=await import("../src/direct-control.js");
+  assert.equal(SELECT_TEXT_LIMIT,2000);
+  const lines="한눈 요약\n• 첫째 줄\n• 둘째 줄";
+  assert.deepEqual(readAction({type:"SELECT_TEXT",find:lines}),{type:"SELECT_TEXT",find:lines});
+  assert.equal(readAction({type:"SELECT_TEXT",find:"가".repeat(2000)}).find.length,2000);
+  assert.throws(()=>readAction({type:"SELECT_TEXT",find:"가".repeat(2001)}));
+  assert.throws(()=>readAction({type:"SELECT_TEXT",find:"   "}));
+  assert.deepEqual(readAction({type:"SELECT_RANGE",from:"한눈 요약",to:"• 마지막 줄"}),{type:"SELECT_RANGE",from:"한눈 요약",to:"• 마지막 줄"});
+  assert.throws(()=>readAction({type:"SELECT_RANGE",from:"",to:"끝"}));
+  assert.throws(()=>readAction({type:"SELECT_RANGE",from:"시작",to:""}));
+  assert.throws(()=>readAction({type:"SELECT_RANGE",from:"시작"}));
+  assert.throws(()=>readAction({type:"SELECT_RANGE",from:"시작",to:"끝",nodeId:"r.1"}));
+  assert.throws(()=>readAction({type:"SELECT_RANGE",from:"x".repeat(201),to:"끝"}));
 });

@@ -15,6 +15,8 @@ import dev.pocketworker.agent.core.accessibility.isExecutionButton
 import dev.pocketworker.agent.core.accessibility.isBlogContentLabel
 import dev.pocketworker.agent.core.accessibility.isBlogContentScreen
 import dev.pocketworker.agent.core.accessibility.BLOG_APP_PACKAGE
+import dev.pocketworker.agent.core.accessibility.isDraftDeleteLabel
+import dev.pocketworker.agent.core.accessibility.isDraftDeleteScreen
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -269,5 +271,35 @@ class OwnerConfirmationTest {
         assertFalse(isBlogContentScreen(BLOG_APP_PACKAGE, listOf("확인", "취소"), guarded = false))
         assertFalse(isBlogContentScreen(BLOG_APP_PACKAGE, listOf("양털 타월"), guarded = true))
         assertFalse(isBlogContentScreen("com.android.chrome", listOf("양털 타월"), guarded = false))
+    }
+
+    @Test fun onlyTheNaverBlogDraftCleanupDeleteIsAllowed() {
+        // The owner asked for the 임시저장 목록의 선택 삭제 cleanup to be allowed.
+        for (label in listOf("선택 삭제", "선택 삭제 영역", "삭제", "삭제하기", "확인", "확인하기")) assertTrue(label, isDraftDeleteLabel(label))
+        for (label in listOf("등록", "발행", "결제", "송금", "이체", "구매", "주문", "포인트 사용", "삭제 취소", "전체 삭제", "취소")) {
+            assertFalse(label, isDraftDeleteLabel(label))
+        }
+        val list = listOf("임시 저장된 글 9", "스끼다시 14접시 고성 봉포회가 모둠회 12만원 2026.12.27 10:39 작성중", "편집", "선택 삭제")
+        assertTrue(isDraftDeleteScreen(BLOG_APP_PACKAGE, list))
+        // Same button outside the Naver Blog app, or on a screen without draft cues: still protected.
+        assertFalse(isDraftDeleteScreen("com.nhn.android.search", list))
+        assertFalse(isDraftDeleteScreen(BLOG_APP_PACKAGE, listOf("내 글 목록", "편집", "선택 삭제")))
+        // A payment word anywhere on the screen keeps the guard on.
+        assertFalse(isDraftDeleteScreen(BLOG_APP_PACKAGE, list + "결제"))
+        assertFalse(isDraftDeleteScreen(BLOG_APP_PACKAGE, listOf("임시 저장된 글", "쿠팡 구매 후기", "선택 삭제")))
+        // A bare 삭제/확인 button needs the delete confirmation prompt; 선택 삭제 itself does not.
+        assertFalse(isDraftDeleteScreen(BLOG_APP_PACKAGE, listOf("임시 저장된 글", "편집", "삭제")))
+        assertTrue(isDraftDeleteScreen(BLOG_APP_PACKAGE, listOf("임시 저장된 글", "선택한 글을 삭제하시겠습니까?", "취소", "삭제")))
+        // Without the allowance every one of these stays guarded exactly as before.
+        assertEquals(ControlRisk.PROTECTED, buttonRisk("선택 삭제", confirm = true))
+        assertTrue(needsOwnerForButton("선택 삭제", confirm = true))
+        assertNull(buttonRisk("선택 삭제", confirm = true, allowDraftDelete = true))
+        assertNull(buttonRisk("삭제", confirm = true, allowDraftDelete = true))
+        for (label in listOf("결제하기", "송금", "이체", "구매하기", "주문하기", "전체 삭제", "삭제 취소", "결제", "구매")) {
+            assertEquals(label, ControlRisk.PROTECTED, buttonRisk(label, confirm = true, allowDraftDelete = true))
+            assertEquals(label, ControlRisk.PROTECTED, buttonRisk(label, confirm = false, allowDraftDelete = true))
+        }
+        assertNotNull(buttonRisk("등록", confirm = true, allowDraftDelete = true))
+        assertNotNull(buttonRisk("포인트 사용", confirm = true, allowDraftDelete = true))
     }
 }

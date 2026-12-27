@@ -91,7 +91,7 @@ internal fun Observation.confirmPrompts(chrome: List<String> = editorChrome() + 
     ownerConfirmation || body.optBoolean("truncated") || panes.any(::protectedPane) ||
         chrome.any(guardedContext::containsMatchIn) || (cursorBody == null && chrome.any { protectedPane(it) })
 
-internal fun AccessibilityNodeInfo.controlRisk(composer: Boolean, confirm: Boolean, rewardGroup: Boolean): ControlRisk? {
+internal fun AccessibilityNodeInfo.controlRisk(composer: Boolean, confirm: Boolean, rewardGroup: Boolean, draftDelete: Boolean = false): ControlRisk? {
     val field = isInputField()
     val captions = listOfNotNull(contentDescription, hintText, if (field) null else text)
         .map { it.toString().buttonCaption() }
@@ -101,7 +101,7 @@ internal fun AccessibilityNodeInfo.controlRisk(composer: Boolean, confirm: Boole
     val container = !isClickable && !isCheckable && !field && childCount > 0
     val risk = captions.mapNotNull {
         if (container && isRewardHeading(it)) return@mapNotNull null
-        buttonRisk(it, confirm, rewardGroup, composer && publishLabel.matches(it))
+        buttonRisk(it, confirm, rewardGroup, composer && publishLabel.matches(it), draftDelete && isDraftDeleteLabel(it))
     }.maxOrNull()
     return if (!isEnabled && (isClickable || field)) maxOf(ControlRisk.INCOMPLETE, risk ?: ControlRisk.INCOMPLETE) else risk
 }
@@ -240,25 +240,31 @@ internal fun namedBodyEditor(hint: CharSequence?, name: String?) =
 internal fun bodyEditorInfo(hint: CharSequence?, name: String?): Boolean =
     listOf(hint,name).none { value -> value != null && (fieldRisk.containsMatchIn(value) || titleMark.matches(editorKey(value))) }
 
-private fun Observation.buttonGuard(selected: ClickControl, chrome: List<String>): ControlRisk? {
+private fun Observation.buttonGuard(selected: ClickControl, chrome: List<String>, draftDelete: Boolean = false): ControlRisk? {
     val caption = selected.label.buttonCaption()
     val reward = isRewardAction(caption)
     val confirm = confirmPrompts(chrome)
     val composer = publishLabel.matches(caption) && allowsPublishConfirmation(chrome)
     val branch = nodes.filterKeys { it == selected.id || it.startsWith(selected.id + ".") }.values
-    val risk = (branch.mapNotNull { it.controlRisk(composer, confirm, reward) } +
-        listOfNotNull(buttonRisk(caption, confirm, reward, composer))).maxOrNull()
+    val risk = (branch.mapNotNull { it.controlRisk(composer, confirm, reward, draftDelete) } +
+        listOfNotNull(buttonRisk(caption, confirm, reward, composer, draftDelete && isDraftDeleteLabel(caption)))).maxOrNull()
     if (risk == ControlRisk.OFFER && buttonRisk(caption,confirm) == ControlRisk.OFFER &&
         chrome.any(::isBenefitSurface) && chrome.none(::isTransactionTitle)) return null
     return risk
 }
+
+// The text a screen shows: walked node labels plus the editor chrome and pane titles. Used for the
+// one draft-cleanup exception (Naver Blog 임시저장 목록의 선택 삭제).
+private fun Observation.screenTexts(): List<String> =
+    nodes.values.flatMap { node -> listOfNotNull(node.text?.toString(), node.contentDescription?.toString()) } + editorChrome() + panes
+internal fun Observation.draftDeleteScreen(): Boolean = isDraftDeleteScreen(pkg, screenTexts())
 
 internal fun Observation.recoverableClickBlock(action: JSONObject): PointerBlocked? {
     val chrome = editorChrome() + panes
     if (chrome.any(guardedContext::containsMatchIn) || panes.any(::protectedPane)) return null
     val selected = intendedNodeId(action, this)?.let(::clickControl) ?: return null
     val node = nodes[selected.id] ?: return null
-    val risk = buttonGuard(selected, chrome) ?: return null
+    val risk = buttonGuard(selected, chrome, draftDeleteScreen()) ?: return null
     // A named bottom tab and a picture tap must both be rejected before sending any input.
     // Its own label can also match isTransactionTitle, so check the tab's location first.
     val bounds = node.screenBounds()
@@ -297,7 +303,12 @@ internal fun Observation.operatorNeedsOwner(action: JSONObject, label: String?):
     // Those cards are article content, so the whole-screen guard steps aside while no checkout or
     // account control is on screen. A guarded payment/login phrase still blocks everything.
     val blogContent = blogContentScreen()
-    if (guarded || (!blogContent && panes.any(::protectedPane))) return true
+    // Naver Blog 임시저장 목록의 선택 삭제 (and its delete confirmation) is the one allowed delete.
+    val draftDelete = action.getString("type") == "CLICK" && label != null && isDraftDeleteLabel(label) && draftDeleteScreen()
+    val guardedPhrase = chrome.filter(guardedContext::containsMatchIn)
+    val deleteOnly = guardedPhrase.isNotEmpty() && guardedPhrase.all { draftDeletePrompt.containsMatchIn(it) }
+    if (guarded && !(draftDelete && deleteOnly)) return true
+    if (!blogContent && panes.any(::protectedPane) && !draftDelete) return true
     val id = intendedNodeId(action, this)
     return when (action.getString("type")) {
         "POINTER_TAP" -> !bodyImeAllowed || body.optBoolean("truncated") && !body.optBoolean("previewChecked")
@@ -321,7 +332,8 @@ internal fun Observation.operatorNeedsOwner(action: JSONObject, label: String?):
             if (body.optBoolean("truncated") && !navigationLabel.matches(caption) && !dismissPopup(caption) &&
                 !isDraftLabel(caption) && !reward && !content) return true
             if (content) return false
-            buttonGuard(selected, chrome) != null
+            if (draftDelete) return false
+            buttonGuard(selected, chrome, draftDelete) != null
         }
         "BACK", "SCROLL" -> false
         else -> true

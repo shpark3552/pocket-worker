@@ -122,6 +122,11 @@ internal class DirectTurn(private val view: Observation, private val app: String
                 out.put("type", type).put("find", raw.getString("find"))
                 R.string.direct_select
             }
+            "SELECT_RANGE" -> {
+                require(cursorEditOffered && raw.optString("from").isNotEmpty() && raw.optString("to").isNotEmpty())
+                out.put("type", type).put("from", raw.getString("from")).put("to", raw.getString("to"))
+                R.string.direct_select_range
+            }
             "CLICK", "TYPE" -> {
                 val id = raw.getString("nodeId")
                 require(inApp && controls[id]?.first == if (type=="TYPE") "field" else "tap")
