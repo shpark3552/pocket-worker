@@ -40,12 +40,17 @@ class WorkerForegroundService : Service() {
     @Volatile private var currentEngine: AgentEngine? = null
     // The job wake lock is kept here so a detached (stuck) engine's hold can be released at once.
     private var jobLock: PowerManager.WakeLock? = null
-    private fun acquireJobLock(hold: Long) {
+    private fun acquireJobLock(hold: Long): PowerManager.WakeLock {
         val lock = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PocketWorker:job").apply { setReferenceCounted(false) }
         jobLock = lock
         if (hold == 0L) lock.acquire() else lock.acquire(hold)
+        return lock
     }
-    private fun releaseJobLock() {
+    private fun releaseJobLock(lock: PowerManager.WakeLock?) {
+        runCatching { if (lock != null && lock.isHeld) lock.release() }
+        if (jobLock === lock) jobLock = null
+    }
+    private fun releaseDetachedJobLock() {
         val lock = jobLock; jobLock = null
         runCatching { if (lock != null && lock.isHeld) lock.release() }
     }
@@ -130,17 +135,17 @@ class WorkerForegroundService : Service() {
                     runWorkerCommands(frames, { msg -> AgentEngine(store, msg, ws::send, ::log, progress = ::progress) },
                         onPhoto = { photo -> inbox.handle(photo) },
                         onUpdate = { message -> AppUpdater.acceptPush(applicationContext, RelayApi(store), message) },
-                        onAbandoned = { releaseJobLock() }) { engine ->
+                        onAbandoned = { releaseDetachedJobLock() }) { engine ->
                         currentEngine = engine
+                        val lock = acquireJobLock(engine.wakeLockMillis)
                         try {
-                            acquireJobLock(engine.wakeLockMillis)
                             engine.run()
                         } catch (e: CancellationException) { throw e }
                         catch (e: Exception) { log(e.message?.take(120) ?: tr(R.string.job_end)) }
                         finally {
-                            currentEngine = null
+                            if (currentEngine === engine) currentEngine = null
                             activeStep.value = null
-                            releaseJobLock()
+                            releaseJobLock(lock)
                             runCatching { AppUpdater.checkInBackground(applicationContext, RelayApi(store)) }
                         }
                     }
