@@ -62,7 +62,7 @@ internal fun clearRewardContext(label: String): Boolean {
     if (label.length > 400) return false
     val plain = payBrand.replace(label, "NPay")
     val compact = plain.compact()
-    return !protectedOperation.containsMatchIn(plain) && !protectedOperation.containsMatchIn(compact) &&
+    return !rewardUnsafeOperation.containsMatchIn(plain) && !rewardUnsafeOperation.containsMatchIn(compact) &&
         !conditions.containsMatchIn(compact) && !paidOffer.containsMatchIn(compact) &&
         !rewardConflict.containsMatchIn(compact.replace("쿠폰카드","쿠폰")) &&
         smallWonAmounts(compact).all { it in 1..MAX_OCR_CREDIT_WON }
@@ -140,10 +140,18 @@ internal fun isRewardAction(label: String): Boolean {
     if (clickRewardRow.containsMatchIn(compact) || watchReward.containsMatchIn(compact))
         return clearRewardContext(label) && smallWonAmounts(compact).size == 1
     return compact.endsWith("혜택보기") && !conditions.containsMatchIn(compact) &&
-        !protectedLabel(label) && !protectedLabel(compact)
+        smallWonAmounts(compact).all { it in 1..MAX_OCR_CREDIT_WON } &&
+        !rewardUnsafeOperation.containsMatchIn(label) && !rewardUnsafeOperation.containsMatchIn(compact)
 }
 
-private val protectedOperation = Regex(listOf(
+// beta.46 (owner request: "가드 때문에 막히는 것들 대부분을 풀어버려"): the guard now keeps only
+// the minimum safety line -- a final money-out control (결제/송금/이체/출금/구매하기/주문확정), an
+// account or permanent delete (탈퇴/계정 삭제/영구 삭제/전체 삭제), and (in the blog editor) final
+// 발행/등록. Ordinary words such as 확인/예약/적용/완료/저장/선택/변경/수정/동의/허용 no longer block.
+// Reward-row classification keeps its own, wider list (a reward row must not mention a login,
+// consent, permission or payment condition). This does not block taps; it only decides whether
+// OCR text proves a free reward.
+private val rewardUnsafeOperation = Regex(listOf(
     """결제|송금|이체|출금|입금""",
     """결제수단|카드\s*(?:번호|등록)|계좌|금액|구매|주문\s*(?:하기|확정|내역)|예약\s*결제|정기\s*(?:결제|구독)|구독\s*(?:신청|하기)|청구""",
     """(?:포인트|머니|적립금|캐시)\s*(?:를\s*)?(?:사용|쓰기|쓸게요|차감|전환|교환|보내|선물|인출|충전|환전|환급|기부|결제)|(?:사용|차감)\s*포인트""",
@@ -152,9 +160,30 @@ private val protectedOperation = Regex(listOf(
     """bank account|credit card|billing|account recovery|verification|security key|place order|factory reset|pair device|access token|api key""",
     """(?:spend|use|redeem|donate|send|convert|exchange)\s+(?:your\s+)?points?"""
 ).joinToString("|"), RegexOption.IGNORE_CASE)
+
+private val protectedOperation = Regex(listOf(
+    """결제|송금|이체|출금|바로\s*구매|구매\s*하기|구매\s*확정|주문\s*(?:하기|확정|완료)""",
+    """탈퇴|회원\s*탈퇴|계정\s*(?:삭제|지우기|닫기)|영구\s*삭제|전체\s*삭제|복구할\s*수\s*없""",
+    """\b(?:pay|payment|checkout|place order|buy now|transfer|withdraw|delete account|permanent delete)\b"""
+).joinToString("|"), RegexOption.IGNORE_CASE)
+private val finalDeleteAction = Regex("""탈퇴|회원\s*탈퇴|계정\s*(?:삭제|지우기|닫기)|영구\s*삭제|전체\s*삭제|복구할\s*수\s*없""", RegexOption.IGNORE_CASE)
+private val moneyExempt = Regex("""결제\s*(?:수단|정보|내역|방법|예정|혜택|쿠폰|포인트|일|기한)|주문\s*내역|구매\s*(?:평|후기|내역|조건|혜택|목록)|송금\s*(?:내역|수단|정보)|이체\s*(?:내역|정보)""", RegexOption.IGNORE_CASE)
+private val moneyActionCue = Regex("""결제|송금|이체|출금|바로\s*구매|구매\s*하기|구매\s*확정|주문\s*(?:하기|확정|완료)""", RegexOption.IGNORE_CASE)
+private val englishMoneyAction = Regex("""\b(?:pay|payment|checkout|place order|buy now|purchase|transfer|withdraw)\b""", RegexOption.IGNORE_CASE)
+internal fun isFinalMoneyAction(label: String): Boolean {
+    val text = label.buttonCaption()
+    // "N Pay" is a brand name; only a standalone Pay/payment wording is a money action.
+    if (englishMoneyAction.containsMatchIn(payBrand.replace(text, "NPay"))) return true
+    val compact = text.compact()
+    if (compact.isEmpty() || compact.length > 40) return false
+    if (moneyExempt.containsMatchIn(compact)) return false
+    return moneyActionCue.containsMatchIn(compact) || compact in setOf("구매", "주문")
+}
+private val amountOnlyLabel = Regex("""^(?:[₩$€£]?\d[\d,.]*(?:원|p|포인트)?|[₩$€£]\d[\d,.]*)$""")
+internal fun isAmountOnlyLabel(label: String) = label.buttonCaption().compact().let { it.isNotEmpty() && it.length <= 16 && amountOnlyLabel.matches(it) }
 private val price = Regex("""\d[\d,.]*\s*원|[₩$€£]\s*\d""")
-private val explicitConsent = Regex("""(?:동의|허용|승인)(?:하기)?|(?:allow|accept|agree)(?: now)?""", RegexOption.IGNORE_CASE)
 private val ordinaryPrompt = Regex("""(?:확인|제출|등록|신청)(?:하기)?|(?:ok|yes|confirm|submit|register)(?: now)?""", RegexOption.IGNORE_CASE)
+internal fun isOrdinaryPromptLabel(label: String) = ordinaryPrompt.matches(label.buttonCaption())
 internal fun canCheckRewardPrompt(label: String?) = label?.compact() in setOf("확인","확인하기","ok","confirm")
 
 // An offer description can open its details. It is never proof of free credit.
@@ -164,13 +193,13 @@ private fun promotionRisk(text: String, short: String): ControlRisk? {
     val details = offerLink.containsMatchIn(short)
     if (condition == null && !details || sensitiveAction.containsMatchIn(short)) return null
     val rest = short.replaceFirst(condition?.value ?: "구매", "")
-    if (protectedOperation.containsMatchIn(payBrand.replace(text, "NPay").replaceFirst("구매","")) ||
-        protectedOperation.containsMatchIn(rest) || conditions.containsMatchIn(rest)) return null
+    if (rewardUnsafeOperation.containsMatchIn(payBrand.replace(text, "NPay").replaceFirst("구매","")) ||
+        rewardUnsafeOperation.containsMatchIn(rest) || conditions.containsMatchIn(rest)) return null
     if (condition == null || !details || price.containsMatchIn(short) || !clearRewardContext(rest)) return ControlRisk.READOUT
     return ControlRisk.OFFER
 }
 
-internal fun protectedLabel(label: CharSequence) = protectedOperation.containsMatchIn(label) || price.containsMatchIn(label)
+internal fun protectedLabel(label: CharSequence) = protectedOperation.containsMatchIn(label)
 internal fun isRewardHeading(title: String) = title.length <= 40 && rewardHeading.matches(title.compact())
 private val benefitSurface = Regex("""(?:$brand)?(?:혜택|포인트혜택|혜택보기|포인트적립|포인트받기|포인트모으기)""")
 internal fun isBenefitSurface(title: String) = title.length <= 80 &&
@@ -271,13 +300,21 @@ internal fun isWebContentBlock(
     return labelLength >= 80 || childCount > 0 || name == "WebView"
 }
 
-// Plain page text with no click action and no clickable ancestor is never an action itself.
+// Plain text without a click action and without a clickable ancestor is never an action itself,
+// in a browser page or in a native app. Text inside a clickable row/button still keeps its guard.
+internal fun isInertText(
+    role: String, interactive: Boolean, hasClickAction: Boolean, hasClickableAncestor: Boolean,
+    input: Boolean, password: Boolean
+): Boolean {
+    if (input || password || interactive || hasClickAction || hasClickableAncestor) return false
+    return webSimpleRole(role) in webTextRoles
+}
 internal fun isInertWebText(
     web: Boolean, role: String, interactive: Boolean, hasClickAction: Boolean, hasClickableAncestor: Boolean,
     input: Boolean, password: Boolean
 ): Boolean {
-    if (!web || input || password || interactive || hasClickAction || hasClickableAncestor) return false
-    return webSimpleRole(role) in webTextRoles
+    if (!web) return false
+    return isInertText(role, interactive, hasClickAction, hasClickableAncestor, input, password)
 }
 
 // ---- beta.46: harmless 확인 inside Naver Blog category/tag editing dialogs ----------------------
@@ -314,25 +351,20 @@ internal enum class ControlRisk { OFFER, READOUT, AMOUNT, INCOMPLETE, PROMPT, PR
 
 internal fun buttonRisk(
     label: String, confirm: Boolean, rewardGroup: Boolean = false, publishing: Boolean = false, allowDraftDelete: Boolean = false,
-    allowEditConfirm: Boolean = false
+    allowEditConfirm: Boolean = false, finalPublish: Boolean = false
 ): ControlRisk? {
     val text = label.buttonCaption()
     if (allowDraftDelete && isDraftDeleteLabel(text)) return null
     if (allowEditConfirm && isEditConfirmLabel(text)) return null
     if (isRewardAction(text) || rewardGroup && rewardAmount.matches(text.compact())) return null
-    val short = text.takeIf { it.length <= 120 }?.compact()
-    if (short != null) promotionRisk(text,short)?.let { return it }
-    if (short != null && (balance.matches(short) || conditionalOffer.matches(short))) return ControlRisk.READOUT
-    if (explicitConsent.matches(text)) return ControlRisk.PROTECTED
-    if (protectedOperation.containsMatchIn(text)) {
-        if (short != null && payBrand.containsMatchIn(text) &&
-            (wonAmount.containsMatchIn(short) || benefitCue.containsMatchIn(short)) && clearRewardContext(text)) {
-            return ControlRisk.AMOUNT
-        }
-        return ControlRisk.PROTECTED
-    }
-    if (short != null && short.endsWith("혜택보기") && (conditions.containsMatchIn(short) || protectedOperation.containsMatchIn(short))) return ControlRisk.PROTECTED
-    if (price.containsMatchIn(text)) return ControlRisk.AMOUNT
+    val compact = text.compact()
+    // Naver Blog final publish (발행/등록/게시) stays guarded so a post is never published by accident.
+    if ((finalPublish || publishing) && isPublishLabel(text)) return ControlRisk.PROTECTED
+    // Minimum safety line: final money-out and account/permanent delete controls.
+    if (isFinalMoneyAction(text) || finalDeleteAction.containsMatchIn(compact)) return ControlRisk.PROTECTED
+    // A price-only button (for example just "15,000원") can be a payment button; long text with a price is not.
+    if (isAmountOnlyLabel(text)) return ControlRisk.AMOUNT
+    // A 확인/제출/신청 button is a prompt only when its dialog carries a final-payment/delete/publish prompt.
     if (confirm && ordinaryPrompt.matches(text) && !publishing) return ControlRisk.PROMPT
     return null
 }

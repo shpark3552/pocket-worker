@@ -71,13 +71,18 @@ class DraftDeleteAndPointerGuardTest {
     }
 
     @Test fun irreversibleAndMoneyGuardsStayProtectedWithTheDraftAllowance() {
+        // beta.46: the guard keeps only the minimum safety line -- final money-out and account or
+        // permanent delete. Ordinary 삭제/확인/포인트 사용/본인 인증 no longer block.
         val mustStayProtected = listOf("결제", "결제하기", "송금", "송금하기", "이체", "구매", "구매하기",
-            "주문하기", "전체 삭제", "삭제 취소", "포인트 사용", "탈퇴", "본인 인증")
+            "주문하기", "주문확정", "전체 삭제", "탈퇴", "영구 삭제", "계정 삭제")
         for (label in mustStayProtected) {
             for (allow in listOf(false, true)) {
                 assertEquals("$label allow=$allow", ControlRisk.PROTECTED, buttonRisk(label, confirm = true, allowDraftDelete = allow))
                 assertEquals("$label allow=$allow", ControlRisk.PROTECTED, buttonRisk(label, confirm = false, allowDraftDelete = allow))
             }
+        }
+        for (label in listOf("삭제", "삭제하기", "선택 삭제", "삭제 취소", "포인트 사용", "본인 인증", "확인")) {
+            assertNull("$label", buttonRisk(label, confirm = false, allowDraftDelete = false))
         }
         // 등록/발행 are publish controls: still recognised as publish labels, never a draft-delete label,
         // and 등록 still raises the confirmation prompt even with the draft allowance on.
@@ -87,14 +92,10 @@ class DraftDeleteAndPointerGuardTest {
         }
         assertNotNull(buttonRisk("등록", confirm = true, allowDraftDelete = false))
         assertNotNull(buttonRisk("등록", confirm = true, allowDraftDelete = true))
-        // without the draft screen evidence the delete labels stay blocked
-        for (label in listOf("선택 삭제", "선택 삭제 영역", "삭제", "삭제하기")) {
-            assertEquals(label, ControlRisk.PROTECTED, buttonRisk(label, confirm = true, allowDraftDelete = false))
-        }
+        // 확인 is a prompt when confirm=true; the draft allowance clears it.
         for (label in listOf("확인", "확인하기")) {
             assertNotNull(label, buttonRisk(label, confirm = true, allowDraftDelete = false))
         }
-        // only the exact draft delete labels pass when the screen check said yes
         for (label in listOf("선택 삭제", "선택 삭제 영역", "삭제", "삭제하기", "확인", "확인하기")) {
             assertNull(label, buttonRisk(label, confirm = true, allowDraftDelete = true))
         }

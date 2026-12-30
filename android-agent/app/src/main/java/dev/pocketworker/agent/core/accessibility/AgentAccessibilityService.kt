@@ -282,8 +282,11 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
             if (--remaining < 0 || depth > 52 || node.packageName?.toString() != pkg) return false
             if (budget != null && budget.expired()) return false
             if (!node.isVisibleToUser) return true
-            val text = listOfNotNull(node.text, node.contentDescription, node.hintText, node.viewIdResourceName, node.paneTitle).joinToString(" ")
-            if (node.isPassword || protectedText.containsMatchIn(text) || privateControls.containsMatchIn(text) || hasProtectedEditorContext(text)) return false
+            val text = listOfNotNull(if (node.isInputField()) null else node.text, node.contentDescription, node.hintText, node.viewIdResourceName, node.paneTitle).joinToString(" ")
+            // beta.46: only a password/OTP input or a clickable control with a sensitive label makes the
+            // screen sensitive; article text that merely mentions a password or 인증 is page content.
+            val sensitiveNode = node.isPassword || node.isInputField() || node.isClickable || node.isCheckable
+            if (node.isPassword || sensitiveNode && (protectedText.containsMatchIn(text) || privateControls.containsMatchIn(text)) || hasProtectedEditorContext(text)) return false
             return (0 until node.childCount).all { i -> node.getChild(i)?.let { check(it, depth + 1) } == true }
         }
         return check(root, 0)
@@ -358,8 +361,9 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
             val desc = n.contentDescription?.toString().orEmpty().take(120)
             val rid = n.viewIdResourceName.orEmpty().takeLast(96)
             val hint = n.hintText?.toString().orEmpty().take(120)
-            val metadata = listOf(label, desc, rid, hint, n.paneTitle?.toString().orEmpty()).joinToString(" ")
-            if (n.isPassword || protectedText.containsMatchIn(metadata) || (phoneScope && privateControls.containsMatchIn(metadata))) {
+            val metadata = listOf(desc, rid, hint, n.paneTitle?.toString().orEmpty(), if (n.isInputField()) "" else label).joinToString(" ")
+            val sensitiveNode = n.isPassword || n.isInputField() || n.isClickable || n.isCheckable
+            if (n.isPassword || sensitiveNode && (protectedText.containsMatchIn(metadata) || (phoneScope && privateControls.containsMatchIn(metadata)))) {
                 enableComposerIme(false)
                 throw ManualAction(R.string.sensitive_screen)
             }

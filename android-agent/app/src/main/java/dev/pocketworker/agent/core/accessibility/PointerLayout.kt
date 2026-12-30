@@ -60,7 +60,6 @@ internal class PointerLayout private constructor(
         fun read(root: AccessibilityNodeInfo, view: Observation, bitmap: Bitmap, capture: RewardCapture): PointerLayout? {
             val anchors = mutableListOf<TapAnchor>()
             val blocked = mutableListOf<TapGuard>()
-            val anonymous = mutableListOf<TapGuard>()
             val navigation = mutableListOf<Navigation>()
             val captions = mutableListOf<Pair<Rect, String>>()
             // Every label this raw walk sees, so the draft-cleanup decision never depends on a
@@ -72,6 +71,7 @@ internal class PointerLayout private constructor(
             var visited = 0
             val composer = view.allowsPublishConfirmation()
             val confirm = view.confirmPrompts()
+            val finalPublish = view.publishPanelOpen()
             var draftDelete = false
             fun visit(node: AccessibilityNodeInfo, path: String, parentButton: Rect?, parentReward: Boolean, depth: Int, parentRow: Rect?, insideWeb: Boolean): Boolean {
                 if (++visited > 2400 || depth > 52 || node.packageName?.toString() != view.pkg) return false
@@ -110,7 +110,7 @@ internal class PointerLayout private constructor(
                     }
                     val editable = node.isInputField()
                     val clickAction = AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK in node.actionList
-                    val risk = node.controlRisk(composer, confirm, reward, draftDelete, view.pkg == BLOG_APP_PACKAGE)
+                    val risk = node.controlRisk(composer, confirm, reward, draftDelete, view.pkg == BLOG_APP_PACKAGE, finalPublish)
                     val bottom = bounds.centerY() >= window.top + window.height() * 4 / 5
                     val name = label ?: if (startsButton) view.clickControl(path)?.label else null
                     val dismiss = ordinaryNavigation(name, resource, bottom = false)
@@ -137,22 +137,18 @@ internal class PointerLayout private constructor(
                         val textLength = maxOf(node.text?.length ?: 0, node.contentDescription?.length ?: 0, node.hintText?.length ?: 0)
                         val contentBlock = isWebContentBlock(web, role, editable, node.isPassword, node.childCount,
                             textLength, bounds.width(), bounds.height(), window.width(), window.height())
-                        val inertText = isInertWebText(web, role, interactive, clickAction, parentButton != null,
+                        // Plain non-clickable text with no clickable ancestor is page/article content, not a button.
+                        val inertText = isInertText(role, interactive, clickAction, parentButton != null,
                             editable, node.isPassword)
                         val guarded = if (contentBlock || inertText) null else
                             guardedTapRisk(risk, interactive || clickAction, node.childCount, parentButton != null)
                         if (guarded != null) blocked.add(TapGuard(area,role,guarded,path,row,bounds,!interactive && node.childCount > 0,rewardPrompt,offer,
                             label = (label ?: name)?.take(40), draftCandidate = draftCandidate))
-                    } else if (startsButton && !ordinary && !reward && label == null && !node.isInputField() && !node.isCheckable &&
-                        isRow(bounds) && bounds.width() >= window.width() / 5 && bounds.width() >= bounds.height() &&
-                        view.clickControl(path) == null) {
-                        anonymous.add(TapGuard(bounds, role, ControlRisk.AMOUNT, path, row))
                     }
                 }
                 for (i in 0 until node.childCount) {
                     val child = node.getChild(i)
                     if (child != null && !visit(child, "$path.$i", button, reward, depth + 1, row, web)) return false
-                    if (child == null && view.body.optBoolean("truncated")) blocked.add(TapGuard(bounds, role, ControlRisk.INCOMPLETE, path))
                 }
                 return true
             }
@@ -163,12 +159,6 @@ internal class PointerLayout private constructor(
             draftDelete = evidence.allowed
             if (draftDelete) blocked.removeAll { it.draftCandidate }
             val benefits = view.panes.any(::isBenefitSurface) || captions.any { isBenefitSurface(it.second) }
-            if (benefits) {
-                for (target in anonymous) {
-                    if (anchors.none { it.bounds != target.bounds && target.bounds.contains(it.bounds) && it.interactive } &&
-                        blocked.none { Rect.intersects(target.bounds, it.bounds) }) blocked.add(target)
-                }
-            }
             val crops = mutableMapOf<Rect, RewardRow>()
             // A clickable badge and its action can both request the same row. Count its pixels once.
             val rowsByArea = mutableMapOf<Rect, RewardRow>()

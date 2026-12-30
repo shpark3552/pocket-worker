@@ -11,6 +11,7 @@ import dev.pocketworker.agent.core.accessibility.isPublishLabel
 import dev.pocketworker.agent.core.accessibility.isWebBrowserPackage
 import dev.pocketworker.agent.core.accessibility.isWebContentBlock
 import dev.pocketworker.agent.core.accessibility.planRangeSelectionInText
+import dev.pocketworker.agent.core.accessibility.publishPanelOpen
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -99,14 +100,50 @@ class Beta46GuardTest {
         assertNull(buttonRisk("확인하기", confirm = true, allowEditConfirm = true))
         assertEquals(ControlRisk.PROMPT, buttonRisk("확인", confirm = true, allowEditConfirm = false))
         // Other final labels are untouched by the allowance.
-        for (label in listOf("등록", "삭제", "결제", "송금", "주문하기", "탈퇴")) {
+        for (label in listOf("등록", "결제", "송금", "주문하기", "탈퇴", "영구 삭제")) {
             assertNotNull(label, buttonRisk(label, confirm = true, allowEditConfirm = true))
         }
+        // beta.46 relaxation: a plain 삭제 is no longer blocked everywhere; account/permanent delete is.
+        assertNull(buttonRisk("삭제", confirm = true, allowEditConfirm = true))
         assertTrue(isPublishLabel("발행"))
         assertTrue(isPublishLabel("게시"))
         assertNotNull(buttonRisk("등록", confirm = true, allowEditConfirm = true))
-        assertEquals(ControlRisk.PROTECTED, buttonRisk("삭제", confirm = true, allowEditConfirm = true))
         assertEquals(ControlRisk.PROTECTED, buttonRisk("결제", confirm = true, allowEditConfirm = true))
+        assertEquals(ControlRisk.PROTECTED, buttonRisk("영구 삭제", confirm = true, allowEditConfirm = true))
+        assertEquals(ControlRisk.PROTECTED, buttonRisk("탈퇴", confirm = true, allowEditConfirm = true))
+        // Final publish is PROTECTED when the caller marks the blog/Chrome editor context.
+        assertEquals(ControlRisk.PROTECTED, buttonRisk("발행", confirm = false, finalPublish = true))
+        assertEquals(ControlRisk.PROTECTED, buttonRisk("등록", confirm = false, finalPublish = true))
+    }
+
+    @Test fun ordinaryWordsNoLongerBlockAndOnlyTheMinimumSafetyLineStaysProtected() {
+        // Owner request 2026-12-30: 확인/예약/적용/완료/저장/선택/변경/수정 and similar ordinary words
+        // must not block a button by themselves (no final-confirm prompt context here).
+        for (label in listOf("확인", "확인하기", "예약", "예약하기", "적용", "적용하기", "완료", "저장", "임시저장",
+            "선택", "변경", "수정", "삭제", "삭제하기", "동의", "허용", "승인", "취소")) {
+            assertNull(label, buttonRisk(label, confirm = false))
+        }
+        for (label in listOf("결제", "결제하기", "송금", "송금하기", "이체", "출금", "구매하기", "바로구매",
+            "주문하기", "주문확정", "탈퇴", "회원 탈퇴", "계정 삭제", "영구 삭제", "전체 삭제")) {
+            assertEquals(label, ControlRisk.PROTECTED, buttonRisk(label, confirm = false))
+        }
+        // A price-only button stays an AMOUNT control; long text that merely contains a price does not.
+        assertEquals(ControlRisk.AMOUNT, buttonRisk("15,000원", confirm = false))
+        assertNull(buttonRisk("팩당 2495원 외갓집 부대찌개 4팩 내돈내산", confirm = false))
+        assertNull(buttonRisk("3,280원에 산 블리스텍스 립밤 후기", confirm = false))
+    }
+
+    @Test fun finalPublishIsGuardedOnlyWhenThePublishPanelOrConfirmDialogIsOpen() {
+        // Chrome editor with the publish panel closed: the top 발행 opens the panel, so it is not final.
+        val closed = listOf("발행", "임시저장", "저장", "글꼴", "크기", "굵게", "인용구",
+            "귤여워서 갖고 다니는 붕어빵 손난로 보조배터리", "버튼 구분 팁", "태그: #참붕어빵손난로")
+        assertFalse(publishPanelOpen(closed))
+        // Panel open (2026-12-30 publish panel screenshot labels).
+        val open = closed + listOf("카테고리", "FOOD", "공개 설정", "전체공개", "이웃공개", "태그 편집",
+            "발행 시간", "현재", "예약", "댓글허용", "공감허용", "발행")
+        assertTrue(publishPanelOpen(open))
+        // A final publish confirm dialog is always a publish context.
+        assertTrue(publishPanelOpen(listOf("이 글을 발행하시겠습니까?", "취소", "확인")))
     }
 
     @Test fun rangeSelectionCanBePlannedAgainstOneEditorNodeText() {

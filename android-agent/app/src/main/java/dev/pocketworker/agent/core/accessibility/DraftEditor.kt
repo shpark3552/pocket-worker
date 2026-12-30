@@ -12,11 +12,20 @@ import java.util.Locale
 private val fieldCaption = Regex("""(?:글\s*)?(?:제목|본문|내용)(?:\s*(?:을|를)?\s*입력(?:해\s*주세요|해주세요|하세요|란|창)?[.!…]*)?|(?:(?:post|blog|article)\s+)?(?:title|body|content)(?:\s+field)?|(?:enter|add|write)\s+(?:a\s+|the\s+)?(?:title|body|content)""", RegexOption.IGNORE_CASE)
 private val fieldResource = Regex("""(?:(?:post|blog|article|document|se|editor|edittext|edit|input|et|text))*(?:title|body|content)(?:(?:edittext|edit|editor|input|field|text|area|view))*""")
 private val fieldRisk = Regex("""비밀번호|인증|계좌|금액|수취|받는\s*사람|수신인|카드|password|verification|recipient|amount|account|card|email|phone|주소|연락처""",RegexOption.IGNORE_CASE)
+// beta.46: screen-wide guarded phrases were cut down to real confirmation prompts of a final payment,
+// account/permanent delete. Ordinary words elsewhere (결제 수단, 계좌 번호, 권한 요청 ...) no longer
+// block typing or taps.
 private val guardedContext = Regex(listOf(
-    """결제\s*(?:수단|정보|비밀번호|금액)|총\s*결제|주문\s*(?:서|정보|확인)|송금\s*(?:금액|확인)|이체\s*(?:금액|확인)|수취인|받는\s*(?:사람|분|계좌)|계좌\s*번호""",
-    """탈퇴\s*(?:확인|하시)|삭제하시|삭제할까요|권한\s*(?:요청|허용)|접근\s*권한|기기\s*(?:등록|페어링)|인증\s*(?:코드|번호|요청)""",
-    """(?:payment|transfer|order|transaction)\s*(?:method|details|summary|amount)|checkout|recipient|bank account|delete account|confirm deletion|amount due""",
-    """grant access|requested permissions|permission request|authorize access|link (?:your )?account|pair (?:a |this )?device|recovery key|access token|api key"""
+    """(?:결제|송금|이체|출금|구매|주문)\s*(?:을|를)?\s*(?:하시겠|할까요|하겠습니까|진행할까요)|총\s*결제\s*(?:금액)?\s*(?:결제|확인)|수취인""",
+    """(?:탈퇴|영구\s*삭제|계정\s*삭제|회원\s*탈퇴)\s*(?:하시겠|할까요|하겠습니까|확인)|복구할\s*수\s*없|삭제하시겠|삭제할까요|지우시겠""",
+    """(?:payment|transfer|checkout|place order|delete account|confirm payment|permanent delete)\b"""
+).joinToString("|"), RegexOption.IGNORE_CASE)
+// A dialog text that asks to confirm the final action itself (not a mere word on screen).
+internal val finalConfirmPrompt = Regex(listOf(
+    """(?:결제|송금|이체|출금|구매|주문|발행|등록|게시|탈퇴|삭제|초기화)\s*(?:을|를)?\s*(?:하시겠|할까요|하겠습니까|진행할까요|확정할까요)""",
+    """(?:영구|계정|회원|전체)\s*(?:삭제|탈퇴)|복구할\s*수\s*없""",
+    """(?:결제|발행|등록|삭제|탈퇴)\s*(?:를|을)?\s*(?:확인|완료)\s*(?:하시겠|할까요|하겠습니까)""",
+    """\b(?:are you sure|confirm (?:payment|purchase|transfer|deletion|publish))\b"""
 ).joinToString("|"), RegexOption.IGNORE_CASE)
 private val publishLabel = Regex("""(?:글\s*)?(?:등록|게시|발행)(?:하기)?|(?:글\s*)?올리기|publish(?: post)?|post(?: now)?""",RegexOption.IGNORE_CASE)
 private val composerSettings = listOf(
@@ -67,6 +76,17 @@ private fun Observation.editorChrome(): List<String> {
 }
 
 internal fun isPublishLabel(value: String) = publishLabel.matches(value.buttonCaption())
+// beta.46: on Chrome the top 발행 button opens the publish settings panel and on the blog app the
+// top 등록 opens the publish options; the FINAL 발행/등록 sits inside that panel. The final control is
+// recognised by the open publish panel cues (category/visibility/tags/time ...) or a 발행 confirm prompt.
+private val publishPanelCue = Regex("""카테고리|공개\s*설정|전체\s*공개|이웃\s*공개|태그\s*편집|발행\s*시간|댓글\s*허용|공감\s*허용|예약\s*발행|발행\s*설정""", RegexOption.IGNORE_CASE)
+private val publishConfirmPrompt = Regex("""(?:발행|등록|게시)\s*(?:을|를)?\s*(?:하시겠|할까요|하겠습니까|확정할까요)""", RegexOption.IGNORE_CASE)
+internal fun publishPanelOpen(chrome: List<String>): Boolean {
+    val joined = chrome.joinToString("\n")
+    if (publishConfirmPrompt.containsMatchIn(joined)) return true
+    return publishPanelCue.findAll(joined).map { it.value }.distinct().count() >= 2
+}
+internal fun Observation.publishPanelOpen(): Boolean = publishPanelOpen(editorChrome() + panes)
 private fun Observation.hasComposerControls() = nodes.any { (id,n) ->
     n.isClickable && !n.isEditable && clickControl(id)?.label?.let { isDraftLabel(it) || publishLabel.matches(it.buttonCaption()) } == true
 }
@@ -77,21 +97,20 @@ internal fun Observation.isDraftInput(node: AccessibilityNodeInfo): Boolean =
     isWritingField(node) && hasComposerControls() && editorChrome().none(guardedContext::containsMatchIn)
 
 internal data class BodyAnchor(val id: String, val area: Rect, val marked: Boolean)
-internal fun hasProtectedEditorContext(text: String) = guardedContext.containsMatchIn(text)
+internal fun hasProtectedEditorContext(text: String) = finalConfirmPrompt.containsMatchIn(text)
 
-internal fun Observation.safeEditorChrome() = (editorChrome() + panes).none(guardedContext::containsMatchIn)
+internal fun Observation.safeEditorChrome() = panes.none { finalConfirmPrompt.containsMatchIn(it) }
 
 internal fun Observation.allowsPublishConfirmation(chrome: List<String> = editorChrome() + panes) = nodes.values.any(::isWritingField) ||
     composerSettings.count { marker -> chrome.any(marker::containsMatchIn) } >= 2
 
-// Editor content often mentions prices or other words ("12,000원", "삭제") without being a
-// payment screen. On a writing screen only a guarded phrase or a protected pane title raises
-// confirmation; anywhere else a protected label in the chrome still does.
+// beta.46: the owner confirmation switch no longer turns every 확인 into a prompt. A screen-wide
+// prompt is only raised when a pane title itself carries a final confirmation prompt; a dialog's
+// own prompt text is checked per tapped 확인 node (finalConfirmContext).
 internal fun Observation.confirmPrompts(chrome: List<String> = editorChrome() + panes): Boolean =
-    ownerConfirmation || body.optBoolean("truncated") || panes.any(::protectedPane) ||
-        chrome.any(guardedContext::containsMatchIn) || (cursorBody == null && chrome.any { protectedPane(it) })
+    panes.any { finalConfirmPrompt.containsMatchIn(it) }
 
-internal fun AccessibilityNodeInfo.controlRisk(composer: Boolean, confirm: Boolean, rewardGroup: Boolean, draftDelete: Boolean = false, allowEditConfirm: Boolean = false): ControlRisk? {
+internal fun AccessibilityNodeInfo.controlRisk(composer: Boolean, confirm: Boolean, rewardGroup: Boolean, draftDelete: Boolean = false, allowEditConfirm: Boolean = false, finalPublish: Boolean = false): ControlRisk? {
     val field = isInputField()
     val captions = listOfNotNull(contentDescription, hintText, if (field) null else text)
         .map { it.toString().buttonCaption() }
@@ -102,15 +121,19 @@ internal fun AccessibilityNodeInfo.controlRisk(composer: Boolean, confirm: Boole
     // beta.46: a 확인 inside the blog app's category/tag editing dialog only confirms the edit.
     val editOk = allowEditConfirm && captions.any(::isEditConfirmLabel) &&
         editDialogConfirmAllowed(packageName?.toString().orEmpty(), editDialogContextTexts(), captions.first(::isEditConfirmLabel))
+    // A 확인/제출/신청 button is prompted only when the dialog around this node asks to confirm a
+    // final payment, account delete or publish.
+    val promptCue = captions.any(::isOrdinaryPromptLabel) && finalConfirmContextTexts()
+    val publishCtx = finalPublish
     val risk = captions.mapNotNull {
         if (container && isRewardHeading(it)) return@mapNotNull null
-        buttonRisk(it, confirm, rewardGroup, composer && publishLabel.matches(it), draftDelete && isDraftDeleteLabel(it), editOk)
+        buttonRisk(it, confirm || promptCue, rewardGroup, composer && publishLabel.matches(it),
+            draftDelete && isDraftDeleteLabel(it), editOk, publishCtx && isPublishLabel(it))
     }.maxOrNull()
     return if (!isEnabled && (isClickable || field)) maxOf(ControlRisk.INCOMPLETE, risk ?: ControlRisk.INCOMPLETE) else risk
 }
 
-// Texts of this node's subtree, used only when the node carries a 확인 label to decide whether the
-// lowest ancestor that holds a category/tag editing cue is that editing dialog.
+// Texts of this node's subtree (capped, for dialog context checks only).
 private fun AccessibilityNodeInfo.editDialogTexts(): List<String> {
     val out = ArrayList<String>()
     var visited = 0
@@ -124,6 +147,19 @@ private fun AccessibilityNodeInfo.editDialogTexts(): List<String> {
     }
     walk(this, 0)
     return out
+}
+
+// True when an ancestor dialog subtree around this node contains a final confirmation prompt.
+private fun AccessibilityNodeInfo.finalConfirmContextTexts(): Boolean {
+    var node: AccessibilityNodeInfo? = this
+    var depth = 0
+    while (node != null && depth < 12) {
+        val texts = node.editDialogTexts()
+        if (texts.any { finalConfirmPrompt.containsMatchIn(it) }) return true
+        node = try { node.parent } catch (_: Throwable) { null }
+        depth++
+    }
+    return false
 }
 
 internal fun AccessibilityNodeInfo.editDialogConfirmAllowed(pkg: String): Boolean =
@@ -284,11 +320,9 @@ private fun Observation.buttonGuard(selected: ClickControl, chrome: List<String>
     val branch = nodes.filterKeys { it == selected.id || it.startsWith(selected.id + ".") }.values
     val editOk = allowEditConfirm && isEditConfirmLabel(caption) &&
         (nodes[selected.id]?.editDialogConfirmAllowed(pkg) == true || branch.any { it.editDialogConfirmAllowed(pkg) })
-    val risk = (branch.mapNotNull { it.controlRisk(composer, confirm, reward, draftDelete, editOk) } +
-        listOfNotNull(buttonRisk(caption, confirm, reward, composer, draftDelete && isDraftDeleteLabel(caption), editOk))).maxOrNull()
-    if (risk == ControlRisk.OFFER && buttonRisk(caption,confirm) == ControlRisk.OFFER &&
-        chrome.any(::isBenefitSurface) && chrome.none(::isTransactionTitle)) return null
-    return risk
+    val finalPublish = publishPanelOpen(chrome)
+    return (branch.mapNotNull { it.controlRisk(composer, confirm, reward, draftDelete, editOk, finalPublish) } +
+        listOfNotNull(buttonRisk(caption, confirm, reward, composer, draftDelete && isDraftDeleteLabel(caption), editOk, finalPublish && isPublishLabel(caption)))).maxOrNull()
 }
 
 // The text a screen shows: walked node labels plus the editor chrome and pane titles. Used for the
@@ -344,21 +378,13 @@ private fun Observation.blogContentScreen(): Boolean {
 internal fun Observation.operatorNeedsOwner(action: JSONObject, label: String?): Boolean {
     if (pkg.isEmpty()) return true
     val chrome = editorChrome() + panes
-    val guarded = chrome.any(guardedContext::containsMatchIn)
-    // The Naver Blog app lists post titles that can mention prices or words like 구매/삭제.
-    // Those cards are article content, so the whole-screen guard steps aside while no checkout or
-    // account control is on screen. A guarded payment/login phrase still blocks everything.
+    // The Naver Blog app lists post titles that can mention prices or words like 구매/삭제. Those
+    // cards are article content, not a checkout, so a click on such a title stays allowed.
     val blogContent = blogContentScreen()
-    // Naver Blog 임시저장 목록의 선택 삭제 (and its delete confirmation) is the one allowed delete.
-    val draftDelete = action.getString("type") == "CLICK" && label != null && isDraftDeleteLabel(label) && draftDeleteScreen()
-    val guardedPhrase = chrome.filter(guardedContext::containsMatchIn)
-    val deleteOnly = guardedPhrase.isNotEmpty() && guardedPhrase.all { draftDeletePrompt.containsMatchIn(it) }
-    if (guarded && !(draftDelete && deleteOnly)) return true
-    if (!blogContent && panes.any(::protectedPane) && !draftDelete) return true
     val id = intendedNodeId(action, this)
     return when (action.getString("type")) {
         "POINTER_TAP" -> !bodyImeAllowed || body.optBoolean("truncated") && !body.optBoolean("previewChecked")
-        "TYPE_AT_POINT" -> body.optBoolean("truncated") || !bodyImeAllowed
+        "TYPE_AT_POINT" -> !bodyImeAllowed
         "ENTER" -> !bodyImeAllowed
         "TYPE_BODY", "DELETE_CHARS", "REPLACE_TEXT", "KEY", "MOVE_CURSOR", "SELECT_TEXT", "SELECT_RANGE" -> cursorBody == null
         "TYPE" -> {
@@ -366,18 +392,14 @@ internal fun Observation.operatorNeedsOwner(action: JSONObject, label: String?):
             if (id == bodyAnchor?.id) return false
             val hints = listOfNotNull(field.hintText, field.contentDescription?.takeUnless { it == field.text }, field.viewIdResourceName?.substringAfterLast('/'))
             !field.isInputField() || !field.isEnabled || field.isPassword || !field.supportsSetText() ||
-                hints.any { fieldRisk.containsMatchIn(it) || protectedLabel(it) } ||
-                (body.optBoolean("truncated") && !isDraftInput(field) && hints.none { navigationLabel.matches(it) })
+                hints.any { fieldRisk.containsMatchIn(it) || protectedLabel(it) }
         }
         "CLICK" -> {
             val caption = label?.buttonCaption().orEmpty()
             val selected = id?.let(::clickControl)
             if (caption.isBlank() || selected == null || selected.label != label) return true
-            val reward = isRewardAction(caption)
-            val content = blogContent && isBlogContentLabel(caption)
-            if (body.optBoolean("truncated") && !navigationLabel.matches(caption) && !dismissPopup(caption) &&
-                !isDraftLabel(caption) && !reward && !content && !draftDelete) return true
-            if (content) return false
+            val draftDelete = isDraftDeleteLabel(caption) && draftDeleteScreen()
+            if (blogContent && isBlogContentLabel(caption)) return false
             if (draftDelete) return false
             val editConfirm = pkg == BLOG_APP_PACKAGE && isEditConfirmLabel(caption)
             buttonGuard(selected, chrome, draftDelete, editConfirm) != null
