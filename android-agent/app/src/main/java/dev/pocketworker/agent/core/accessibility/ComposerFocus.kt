@@ -137,7 +137,19 @@ private fun collectBodyHits(view: Observation, root: AccessibilityNodeInfo, poin
     return BodyHits(hits, otherFields)
 }
 
-private fun checkPointCover(hits: List<VisibleNode>, title: AccessibilityNodeInfo?, allowAnonymousHost: Boolean) {
+private fun webContentCover(view: Observation, hit: VisibleNode): Boolean {
+    val n = hit.node
+    val screen = view.body.optJSONArray("screenBounds") ?: return false
+    val sw = screen.getInt(2) - screen.getInt(0)
+    val sh = screen.getInt(3) - screen.getInt(1)
+    val role = n.className?.toString().orEmpty()
+    val web = view.inWebView(hit.path) || isWebBrowserPackage(view.pkg) || role.endsWith("WebView")
+    val textLength = maxOf(n.text?.length ?: 0, n.contentDescription?.length ?: 0, n.hintText?.length ?: 0)
+    return isWebContentBlock(web, role, n.isInputField(), n.isPassword, n.childCount, textLength,
+        hit.area.width(), hit.area.height(), sw, sh)
+}
+
+private fun checkPointCover(view: Observation, hits: List<VisibleNode>, title: AccessibilityNodeInfo?, allowAnonymousHost: Boolean) {
     val fields = hits.filter { it.node.ordinaryBodyField() }
     val targets = fields.ifEmpty { hits.filter { it.node.isEnabled && it.node.isEditorSurface() } }
         .ifEmpty { hits.filter { it.node.isEnabled && it.node.hasBodyLabel() && !it.node.buttonRole() } }
@@ -148,7 +160,8 @@ private fun checkPointCover(hits: List<VisibleNode>, title: AccessibilityNodeInf
             hit.wrapsEditor(targets) -> false
             n.buttonRole() -> true
             !n.isClickable || n.isInputField() || n.isEditorSurface() || n.isScrollable || n.hasBodyLabel() -> false
-            else -> !(allowAnonymousHost && targets.isEmpty() && n.isFocusable && n.text.isNullOrBlank() && n.contentDescription.isNullOrBlank())
+            else -> !(allowAnonymousHost && (targets.isEmpty() && n.isFocusable && n.text.isNullOrBlank() && n.contentDescription.isNullOrBlank() ||
+                webContentCover(view, hit)))
         }
     }
     if (blocker != null) throw BodyCovered(blocker.node)
@@ -157,14 +170,14 @@ private fun checkPointCover(hits: List<VisibleNode>, title: AccessibilityNodeInf
 
 @RequiresApi(33)
 internal fun AgentAccessibilityService.checkTextPoint(view: Observation, point: Point) =
-    withEditorDetails(view) { root -> checkPointCover(collectBodyHits(view, root, point).nodes, view.cursorBody?.title, allowAnonymousHost = true) }
+    withEditorDetails(view) { root -> checkPointCover(view, collectBodyHits(view, root, point).nodes, view.cursorBody?.title, allowAnonymousHost = true) }
 
 private fun selectedTarget(view: Observation, root: AccessibilityNodeInfo, point: Point): BodyFocusTarget {
     val title = view.cursorBody?.title ?: throw ScreenChanged()
     val screen = root.screenBounds()
     if (!screen.contains(point.x,point.y) || point.y <= title.screenBounds().bottom) throw ManualAction(R.string.pointer_hint)
     val (hits, otherFields) = collectBodyHits(view, root, point)
-    checkPointCover(hits, title, allowAnonymousHost = false)
+    checkPointCover(view, hits, title, allowAnonymousHost = false)
     val fields = hits.filter { it.node.isInputField() }
     fun deepest(items: List<VisibleNode>): AccessibilityNodeInfo? {
         val leaves=items.filter { item -> items.none { it.path.startsWith(item.path+".") } }

@@ -314,6 +314,7 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
         val windowOrder = LinkedHashMap<String, Int>()
         val auxiliaryWindows = LinkedHashSet<Int>()
         var visited = 0; var counted = 0; var chars = 0
+        var extraControls = 0; var extraChars = 0
         var truncated = false; var timedOut = false
     }
 
@@ -330,6 +331,10 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
         private val state: ObserveState, private val publish: () -> Unit
     ) {
         private var limitVisited = 0; private var limitNodes = 0; private var limitChars = 0; private var limitRaw = 0
+        // beta.46: after the summary budget is full, keep collecting real controls (buttons, inputs)
+        // -- for example the controls of Chrome's open publish panel -- instead of dropping them.
+        private val maxExtraControls = 180
+        private val maxExtraChars = 16_000
 
         fun run(root: AccessibilityNodeInfo, prefix: String, visitedLimit: Int, nodeLimit: Int, charLimit: Int, rawLimit: Int) {
             limitVisited = visitedLimit; limitNodes = nodeLimit; limitChars = charLimit; limitRaw = rawLimit
@@ -366,10 +371,12 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
                 if (hint.isNotBlank() && hint != label && hint != desc) state.rawTexts.add(hint)
             }
             val summaryFull = state.counted >= limitNodes || state.chars >= limitChars
+            val input = n.isInputField()
+            val overflowControl = summaryFull && directPhone && (n.isClickable || input) &&
+                state.extraControls < maxExtraControls && state.extraChars < maxExtraChars
             if (summaryFull) state.truncated = true
-            else {
+            if (!summaryFull || overflowControl) {
                 val rect = Rect().also(n::getBoundsInScreen)
-                val input = n.isInputField()
                 if (!rect.isEmpty && (label.isNotBlank() || desc.isNotBlank() || n.isClickable || input || n.isScrollable ||
                         directPhone && (n.isEditorSurface() || n.isPlaybackSurface() || rid.isNotEmpty() && n.isFocusable))) {
                     val item = JSONObject().put("id", path).put("bounds", JSONArray(listOf(rect.left, rect.top, rect.right, rect.bottom)))
@@ -382,8 +389,9 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
                     state.items.add(item)
                     state.byId[path] = n
                     if (row != null) state.rows[path] = row
-                    state.counted++
-                    state.chars += label.length + desc.length + rid.length
+                    val cost = label.length + desc.length + rid.length
+                    if (overflowControl) { state.extraControls++; state.extraChars += cost }
+                    else { state.counted++; state.chars += cost }
                 }
             }
             val collection = n.collectionInfo != null || className.substringAfterLast('.') in setOf("RecyclerView", "ListView", "GridView")

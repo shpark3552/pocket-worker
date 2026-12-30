@@ -245,16 +245,80 @@ internal fun draftDeleteEvidence(pkg: String, texts: List<String>): DraftDeleteE
 internal fun layoutOnlyContainer(interactive: Boolean, childCount: Int, hasClickableAncestor: Boolean) =
     !interactive && childCount > 0 && !hasClickableAncestor
 
+// ---- beta.46: web page content blocks (Chrome desktop sites and in-app WebViews) ----------------
+// A browser page exposes the article as a few huge text nodes whose text is the aggregated page
+// content (it can contain 예약, 확인, 구매, 3,280원 ...). Tapping that text only places the cursor or
+// selects text; it is not a button. The real controls inside the page still carry their own labels
+// and guards. The role must be a plain text/container role: buttons, check boxes, inputs and
+// switches keep their guard even when they are large.
+private val webControlRoles = setOf("Button", "ImageButton", "CheckBox", "RadioButton", "Switch", "ToggleButton",
+    "EditText", "AutoCompleteTextView", "Spinner", "SeekBar", "TabWidget", "Chip")
+private val webTextRoles = setOf("TextView", "View", "StaticText", "WebView")
+private val webBrowserPackages = setOf("com.android.chrome", "com.chrome.beta", "com.chrome.dev", "com.chrome.canary",
+    "org.chromium.chrome", "com.sec.android.app.sbrowser")
+internal fun isWebBrowserPackage(pkg: String) = pkg in webBrowserPackages
+private fun webSimpleRole(role: String) = role.substringAfterLast('.').substringBeforeLast('$')
+internal fun isWebContentBlock(
+    web: Boolean, role: String, input: Boolean, password: Boolean, childCount: Int, labelLength: Int,
+    boundsWidth: Int, boundsHeight: Int, windowWidth: Int, windowHeight: Int
+): Boolean {
+    if (!web || input || password) return false
+    val name = webSimpleRole(role)
+    if (name in webControlRoles) return false
+    if (windowWidth <= 0 || windowHeight <= 0) return false
+    val large = boundsWidth >= windowWidth * 3 / 4 && boundsHeight >= windowHeight / 3
+    if (!large) return false
+    return labelLength >= 80 || childCount > 0 || name == "WebView"
+}
+
+// Plain page text with no click action and no clickable ancestor is never an action itself.
+internal fun isInertWebText(
+    web: Boolean, role: String, interactive: Boolean, hasClickAction: Boolean, hasClickableAncestor: Boolean,
+    input: Boolean, password: Boolean
+): Boolean {
+    if (!web || input || password || interactive || hasClickAction || hasClickableAncestor) return false
+    return webSimpleRole(role) in webTextRoles
+}
+
+// ---- beta.46: harmless 확인 inside Naver Blog category/tag editing dialogs ----------------------
+// The blog app's category chooser and tag editor end with 확인. That button confirms only the edit
+// inside the post composer (category/tag list) and final 발행/등록 is a different control that stays
+// guarded. The allowance needs the blog app, an explicit category/tag editing cue in the same
+// dialog subtree, the exact 확인/확인하기 label, and no final, payment, account or delete-confirm word.
+private val editConfirmLabel = Regex("""^(?:확인|확인하기)$""")
+internal fun isEditConfirmLabel(label: String) = editConfirmLabel.matches(label.compact())
+internal val editDialogCue = Regex("""태그\s*편집|카테고리|태그\s*입력|category|tag\s*edit""", RegexOption.IGNORE_CASE)
+private val editDialogUnsafe = Regex("""결제|송금|이체|출금|입금|구매|주문|탈퇴|발행|게시|등록|예약\s*결제|포인트\s*사용|인증|본인\s*확인|비밀번호|권한\s*(?:허용|요청)|접근\s*권한|동의|승인|허용|로그인|신청|구독|삭제하시겠|삭제할까요|지우시겠|복구할\s*수\s*없""", RegexOption.IGNORE_CASE)
+internal data class EditDialogEvidence(val allowed: Boolean, val reason: String, val cue: Boolean, val unsafe: Boolean,
+                                       val confirm: Boolean, val texts: Int)
+internal fun editDialogEvidence(pkg: String, texts: List<String>): EditDialogEvidence {
+    val cue = texts.any { editDialogCue.containsMatchIn(it) }
+    val unsafe = texts.any { editDialogUnsafe.containsMatchIn(it) }
+    val confirm = texts.any(::isEditConfirmLabel)
+    val reason = when {
+        pkg != BLOG_APP_PACKAGE -> "other_app"
+        !cue -> "no_edit_cue"
+        unsafe -> "unsafe_word"
+        !confirm -> "no_confirm"
+        else -> "ok"
+    }
+    return EditDialogEvidence(reason == "ok", reason, cue, unsafe, confirm, texts.size)
+}
+internal fun editDialogConfirmAllowed(pkg: String, texts: List<String>, label: String) =
+    isEditConfirmLabel(label) && editDialogEvidence(pkg, texts).allowed
+
 internal fun guardedTapRisk(risk: ControlRisk?, interactive: Boolean, childCount: Int, hasClickableAncestor: Boolean): ControlRisk? =
     if (risk == null || layoutOnlyContainer(interactive, childCount, hasClickableAncestor)) null else risk
 
 internal enum class ControlRisk { OFFER, READOUT, AMOUNT, INCOMPLETE, PROMPT, PROTECTED }
 
 internal fun buttonRisk(
-    label: String, confirm: Boolean, rewardGroup: Boolean = false, publishing: Boolean = false, allowDraftDelete: Boolean = false
+    label: String, confirm: Boolean, rewardGroup: Boolean = false, publishing: Boolean = false, allowDraftDelete: Boolean = false,
+    allowEditConfirm: Boolean = false
 ): ControlRisk? {
     val text = label.buttonCaption()
     if (allowDraftDelete && isDraftDeleteLabel(text)) return null
+    if (allowEditConfirm && isEditConfirmLabel(text)) return null
     if (isRewardAction(text) || rewardGroup && rewardAmount.matches(text.compact())) return null
     val short = text.takeIf { it.length <= 120 }?.compact()
     if (short != null) promotionRisk(text,short)?.let { return it }

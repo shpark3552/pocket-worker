@@ -379,6 +379,16 @@ test("controls from another window of the app are accepted as node paths", async
   assert.throws(()=>readAction({type:"CLICK",nodeId:"w.1"}));
 });
 
+test("a direct turn accepts up to 96 controls and rejects 97", async ()=>{
+  const {readTurn,MAX_DIRECT_CONTROLS}=await import("../src/direct-control.js");
+  const now=Date.now(), turnId=randomUUID();
+  assert.equal(MAX_DIRECT_CONTROLS,96);
+  const controls=Array.from({length:MAX_DIRECT_CONTROLS},(_,i)=>({id:`r.${i}`,label:`항목 ${i}`,kind:"tap"}));
+  const view={turnId,inApp:true,currentApp:"Chrome",text:[],controls};
+  assert.equal(readTurn(view,now,now+60000,true,true).controls.length,96);
+  assert.throws(()=>readTurn({...view,controls:[...controls,{id:"r.999",label:"넘침",kind:"tap"}]},now,now+60000,true,true));
+});
+
 test("a stop request ends a direct session after the grace period", async ()=>{
   const {cancelDue,CANCEL_GRACE_MS}=await import("../src/direct-control.js");
   const now=Date.now();

@@ -157,6 +157,10 @@ internal fun planRangeSelection(window: TextWindow, from: String, to: String): T
     return TextMatchPlan.Ready(startAbs, endAbs, detail + ",fromAt=${chosen.first},span=${endAbs - startAbs},lines=$lines")
 }
 
+/** The same plan against one editor node's full text (offsets from the start of that text). */
+internal fun planRangeSelectionInText(text: String, from: String, to: String): TextMatchPlan =
+    planRangeSelection(TextWindow(text, 0, 0, 0), from, to)
+
 /**
  * Runs one selection on [io] and verifies the editor reported exactly that range back. Every call
  * into the editor is guarded: a rejected selection, a missing window or an exception of the app

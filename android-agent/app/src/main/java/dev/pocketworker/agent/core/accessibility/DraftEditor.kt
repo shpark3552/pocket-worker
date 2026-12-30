@@ -91,7 +91,7 @@ internal fun Observation.confirmPrompts(chrome: List<String> = editorChrome() + 
     ownerConfirmation || body.optBoolean("truncated") || panes.any(::protectedPane) ||
         chrome.any(guardedContext::containsMatchIn) || (cursorBody == null && chrome.any { protectedPane(it) })
 
-internal fun AccessibilityNodeInfo.controlRisk(composer: Boolean, confirm: Boolean, rewardGroup: Boolean, draftDelete: Boolean = false): ControlRisk? {
+internal fun AccessibilityNodeInfo.controlRisk(composer: Boolean, confirm: Boolean, rewardGroup: Boolean, draftDelete: Boolean = false, allowEditConfirm: Boolean = false): ControlRisk? {
     val field = isInputField()
     val captions = listOfNotNull(contentDescription, hintText, if (field) null else text)
         .map { it.toString().buttonCaption() }
@@ -99,11 +99,47 @@ internal fun AccessibilityNodeInfo.controlRisk(composer: Boolean, confirm: Boole
     if (isPassword || protectedResource(resource) ||
         field && (fieldRisk.containsMatchIn(resource) || captions.any(fieldRisk::containsMatchIn))) return ControlRisk.PROTECTED
     val container = !isClickable && !isCheckable && !field && childCount > 0
+    // beta.46: a 확인 inside the blog app's category/tag editing dialog only confirms the edit.
+    val editOk = allowEditConfirm && captions.any(::isEditConfirmLabel) &&
+        editDialogConfirmAllowed(packageName?.toString().orEmpty(), editDialogContextTexts(), captions.first(::isEditConfirmLabel))
     val risk = captions.mapNotNull {
         if (container && isRewardHeading(it)) return@mapNotNull null
-        buttonRisk(it, confirm, rewardGroup, composer && publishLabel.matches(it), draftDelete && isDraftDeleteLabel(it))
+        buttonRisk(it, confirm, rewardGroup, composer && publishLabel.matches(it), draftDelete && isDraftDeleteLabel(it), editOk)
     }.maxOrNull()
     return if (!isEnabled && (isClickable || field)) maxOf(ControlRisk.INCOMPLETE, risk ?: ControlRisk.INCOMPLETE) else risk
+}
+
+// Texts of this node's subtree, used only when the node carries a 확인 label to decide whether the
+// lowest ancestor that holds a category/tag editing cue is that editing dialog.
+private fun AccessibilityNodeInfo.editDialogTexts(): List<String> {
+    val out = ArrayList<String>()
+    var visited = 0
+    fun walk(node: AccessibilityNodeInfo, depth: Int) {
+        if (visited >= 140 || depth > 20) return
+        visited++
+        node.paneTitle?.toString()?.takeIf { it.isNotBlank() }?.let { out.add(it) }
+        node.text?.toString()?.takeIf { it.isNotBlank() }?.let { out.add(it) }
+        node.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let { out.add(it) }
+        for (i in 0 until node.childCount) node.getChild(i)?.let { walk(it, depth + 1) }
+    }
+    walk(this, 0)
+    return out
+}
+
+internal fun AccessibilityNodeInfo.editDialogConfirmAllowed(pkg: String): Boolean =
+    editDialogConfirmAllowed(pkg, editDialogContextTexts(), "확인")
+
+// The texts of the lowest ancestor subtree that carries a category/tag editing cue.
+private fun AccessibilityNodeInfo.editDialogContextTexts(): List<String> {
+    var node: AccessibilityNodeInfo? = this
+    var depth = 0
+    while (node != null && depth < 14) {
+        val texts = node.editDialogTexts()
+        if (texts.any { editDialogCue.containsMatchIn(it) }) return texts
+        node = try { node.parent } catch (_: Throwable) { null }
+        depth++
+    }
+    return emptyList()
 }
 
 private val cancelWriting = Regex("""(?:글\s*)?작성\s*취소|cancel (?:writing|post|editing)|discard (?:draft|post)""", RegexOption.IGNORE_CASE)
@@ -240,14 +276,16 @@ internal fun namedBodyEditor(hint: CharSequence?, name: String?) =
 internal fun bodyEditorInfo(hint: CharSequence?, name: String?): Boolean =
     listOf(hint,name).none { value -> value != null && (fieldRisk.containsMatchIn(value) || titleMark.matches(editorKey(value))) }
 
-private fun Observation.buttonGuard(selected: ClickControl, chrome: List<String>, draftDelete: Boolean = false): ControlRisk? {
+private fun Observation.buttonGuard(selected: ClickControl, chrome: List<String>, draftDelete: Boolean = false, allowEditConfirm: Boolean = false): ControlRisk? {
     val caption = selected.label.buttonCaption()
     val reward = isRewardAction(caption)
     val confirm = confirmPrompts(chrome)
     val composer = publishLabel.matches(caption) && allowsPublishConfirmation(chrome)
     val branch = nodes.filterKeys { it == selected.id || it.startsWith(selected.id + ".") }.values
-    val risk = (branch.mapNotNull { it.controlRisk(composer, confirm, reward, draftDelete) } +
-        listOfNotNull(buttonRisk(caption, confirm, reward, composer, draftDelete && isDraftDeleteLabel(caption)))).maxOrNull()
+    val editOk = allowEditConfirm && isEditConfirmLabel(caption) &&
+        (nodes[selected.id]?.editDialogConfirmAllowed(pkg) == true || branch.any { it.editDialogConfirmAllowed(pkg) })
+    val risk = (branch.mapNotNull { it.controlRisk(composer, confirm, reward, draftDelete, editOk) } +
+        listOfNotNull(buttonRisk(caption, confirm, reward, composer, draftDelete && isDraftDeleteLabel(caption), editOk))).maxOrNull()
     if (risk == ControlRisk.OFFER && buttonRisk(caption,confirm) == ControlRisk.OFFER &&
         chrome.any(::isBenefitSurface) && chrome.none(::isTransactionTitle)) return null
     return risk
@@ -271,7 +309,8 @@ internal fun Observation.recoverableClickBlock(action: JSONObject): PointerBlock
     if (chrome.any(guardedContext::containsMatchIn) || panes.any(::protectedPane)) return null
     val selected = intendedNodeId(action, this)?.let(::clickControl) ?: return null
     val node = nodes[selected.id] ?: return null
-    val risk = buttonGuard(selected, chrome, draftDeleteScreen()) ?: return null
+    val editConfirm = pkg == BLOG_APP_PACKAGE && isEditConfirmLabel(selected.label)
+    val risk = buttonGuard(selected, chrome, draftDeleteScreen(), editConfirm) ?: return null
     // A named bottom tab and a picture tap must both be rejected before sending any input.
     // Its own label can also match isTransactionTitle, so check the tab's location first.
     val bounds = node.screenBounds()
@@ -340,7 +379,8 @@ internal fun Observation.operatorNeedsOwner(action: JSONObject, label: String?):
                 !isDraftLabel(caption) && !reward && !content && !draftDelete) return true
             if (content) return false
             if (draftDelete) return false
-            buttonGuard(selected, chrome, draftDelete) != null
+            val editConfirm = pkg == BLOG_APP_PACKAGE && isEditConfirmLabel(caption)
+            buttonGuard(selected, chrome, draftDelete, editConfirm) != null
         }
         "BACK", "SCROLL" -> false
         else -> true

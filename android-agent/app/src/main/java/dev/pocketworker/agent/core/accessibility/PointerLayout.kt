@@ -73,10 +73,14 @@ internal class PointerLayout private constructor(
             val composer = view.allowsPublishConfirmation()
             val confirm = view.confirmPrompts()
             var draftDelete = false
-            fun visit(node: AccessibilityNodeInfo, path: String, parentButton: Rect?, parentReward: Boolean, depth: Int, parentRow: Rect?): Boolean {
+            fun visit(node: AccessibilityNodeInfo, path: String, parentButton: Rect?, parentReward: Boolean, depth: Int, parentRow: Rect?, insideWeb: Boolean): Boolean {
                 if (++visited > 2400 || depth > 52 || node.packageName?.toString() != view.pkg) return false
                 if (!node.isVisibleToUser) return true
                 val bounds = node.screenBounds()
+                val role = node.className?.toString().orEmpty()
+                // Web page content (Chrome desktop sites and in-app WebViews) is guarded by its own
+                // controls, not by the aggregated text of the page block behind them (beta.46).
+                val web = insideWeb || role.endsWith("WebView") || isWebBrowserPackage(view.pkg)
                 val interactive = node.isClickable || node.isCheckable || node.isInputField() || node.isPlaybackSurface()
                 val startsButton = (node.isClickable || node.isCheckable) && !node.isScrollable
                 val button = if (startsButton) bounds else parentButton
@@ -87,7 +91,6 @@ internal class PointerLayout private constructor(
                         node.contentDescription?.toString()?.let(::isRewardAction) == true ||
                         view.nodes[path] == node && view.clickControl(path)?.label?.let(::isRewardAction) == true
                 } else parentReward
-                val role = node.className?.toString().orEmpty()
                 val resource = node.viewIdResourceName?.substringAfterLast('/')
                 val label = (node.contentDescription ?: node.text ?: node.hintText)?.toString()?.trim()?.takeIf(String::isNotEmpty)
                 if (rawLabels.size < 4000) {
@@ -105,7 +108,9 @@ internal class PointerLayout private constructor(
                             if (s.isNotBlank()) captions.add(bounds to s.toString())
                         }
                     }
-                    val risk = node.controlRisk(composer, confirm, reward, draftDelete)
+                    val editable = node.isInputField()
+                    val clickAction = AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK in node.actionList
+                    val risk = node.controlRisk(composer, confirm, reward, draftDelete, view.pkg == BLOG_APP_PACKAGE)
                     val bottom = bounds.centerY() >= window.top + window.height() * 4 / 5
                     val name = label ?: if (startsButton) view.clickControl(path)?.label else null
                     val dismiss = ordinaryNavigation(name, resource, bottom = false)
@@ -129,8 +134,13 @@ internal class PointerLayout private constructor(
                         // children; its own aggregated description (for example a WebView page
                         // listing the whole NAVER Npay menu) must not block the whole area. Every real
                         // button inside still carries its own guard from its own label.
-                        val clickAction = AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK in node.actionList
-                        val guarded = guardedTapRisk(risk, interactive || clickAction, node.childCount, parentButton != null)
+                        val textLength = maxOf(node.text?.length ?: 0, node.contentDescription?.length ?: 0, node.hintText?.length ?: 0)
+                        val contentBlock = isWebContentBlock(web, role, editable, node.isPassword, node.childCount,
+                            textLength, bounds.width(), bounds.height(), window.width(), window.height())
+                        val inertText = isInertWebText(web, role, interactive, clickAction, parentButton != null,
+                            editable, node.isPassword)
+                        val guarded = if (contentBlock || inertText) null else
+                            guardedTapRisk(risk, interactive || clickAction, node.childCount, parentButton != null)
                         if (guarded != null) blocked.add(TapGuard(area,role,guarded,path,row,bounds,!interactive && node.childCount > 0,rewardPrompt,offer,
                             label = (label ?: name)?.take(40), draftCandidate = draftCandidate))
                     } else if (startsButton && !ordinary && !reward && label == null && !node.isInputField() && !node.isCheckable &&
@@ -141,12 +151,12 @@ internal class PointerLayout private constructor(
                 }
                 for (i in 0 until node.childCount) {
                     val child = node.getChild(i)
-                    if (child != null && !visit(child, "$path.$i", button, reward, depth + 1, row)) return false
+                    if (child != null && !visit(child, "$path.$i", button, reward, depth + 1, row, web)) return false
                     if (child == null && view.body.optBoolean("truncated")) blocked.add(TapGuard(bounds, role, ControlRisk.INCOMPLETE, path))
                 }
                 return true
             }
-            if (root.windowId != view.window || !visit(root, "r", null, false, 0, null)) return null
+            if (root.windowId != view.window || !visit(root, "r", null, false, 0, null, false)) return null
             // The draft-cleanup allowance is decided again from the raw labels this walk saw plus the
             // labels of the whole observation (all windows of the app), not from the summary.
             val evidence = draftDeleteEvidence(view.pkg, view.rawTexts + rawLabels)

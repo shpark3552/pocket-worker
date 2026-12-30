@@ -3,6 +3,7 @@ package dev.pocketworker.agent.core.accessibility
 import android.accessibilityservice.InputMethod
 import android.os.SystemClock
 import android.view.KeyEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.SurroundingText
 import androidx.annotation.RequiresApi
 import dev.pocketworker.agent.R
@@ -238,12 +239,68 @@ internal suspend fun AgentAccessibilityService.selectBodyRange(source: Observati
     withCursorConnection(source) { ready ->
         if (!source.safeEditorChrome()) throw ScreenChanged()
         val started = SystemClock.elapsedRealtime()
-        val outcome = runSelection(ready.connection) { window -> planRangeSelection(window, f, t) }
+        var outcome = runSelection(ready.connection) { window -> planRangeSelection(window, f, t) }
+        var how = "ime"
+        if (!outcome.ok && outcome.reason in setOf("from_not_found", "to_not_found", "to_after_from_not_found", "to_before_from")) {
+            // beta.46: when the keyboard window only covers the current paragraph block but the focused
+            // editor node holds the whole text, select the same range on the node itself and verify it.
+            val byNode = selectRangeOnEditorNode(f, t)
+            if (byNode != null) { outcome = byNode; how = "node" }
+            else if (outcome.reason in setOf("from_not_found", "to_not_found") && phraseElsewhere(source, f, t))
+                outcome = RangeOutcome(false, outcome.startAbs, outcome.endAbs, "block_boundary", outcome.detail + ",block=1", outcome.reads)
+        }
         val ms = SystemClock.elapsedRealtime() - started
-        DiagLog.record("select_range", "ok" to outcome.ok, "reason" to outcome.reason, "fromLen" to f.length, "toLen" to t.length,
+        DiagLog.record("select_range", "ok" to outcome.ok, "reason" to outcome.reason, "how" to how, "fromLen" to f.length, "toLen" to t.length,
             "startAbs" to outcome.startAbs, "endAbs" to outcome.endAbs, "reads" to outcome.reads, "ms" to ms)
         if (!outcome.ok) throw EditRangeFailed(outcome.reason, outcome.detail + ",ms=$ms")
     }
+}
+
+// True when the missing phrase is visible on the screen but not in the keyboard's text window
+// (the editor limits the window to the current paragraph block).
+private fun phraseElsewhere(source: Observation, from: String, to: String): Boolean {
+    val texts = source.nodes.values.mapNotNull { it.text?.toString() } + source.panes
+    return texts.any { it.contains(from) } || texts.any { it.contains(to) }
+}
+
+/**
+ * Selects [from]..[to] on the focused editor node's own text with ACTION_SET_SELECTION. Used only
+ * when the keyboard's surrounding-text window cannot see both phrases. The selection is accepted
+ * only if the editor reports exactly the requested start and end back; nothing is typed or deleted.
+ */
+@RequiresApi(33)
+private suspend fun AgentAccessibilityService.selectRangeOnEditorNode(from: String, to: String): RangeOutcome? {
+    val candidates = AccessibilityIpc.orNull("range_nodes", 2_000L) {
+        val root = rootNow() ?: return@orNull null
+        val found = ArrayList<AccessibilityNodeInfo>()
+        var visited = 0
+        fun walk(node: AccessibilityNodeInfo, depth: Int) {
+            if (visited >= 1600 || depth > 40) return
+            visited++
+            if (node.isEnabled && node.isVisibleToUser && !node.isPassword && node.isInputField() && (node.text?.length ?: 0) >= 2) found.add(node)
+            for (i in 0 until node.childCount) node.getChild(i)?.let { walk(it, depth + 1) }
+        }
+        walk(root, 0)
+        found
+    } ?: return null
+    for (node in candidates) {
+        val text = node.text?.toString() ?: continue
+        val plan = planRangeSelectionInText(text, from, to) as? TextMatchPlan.Ready ?: continue
+        val args = android.os.Bundle().apply {
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, plan.startAbs)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, plan.endAbs)
+        }
+        if (!node.performActionNow(AccessibilityNodeInfo.ACTION_SET_SELECTION, args)) continue
+        val verified = withTimeoutOrNull(900) {
+            while (true) {
+                delay(70)
+                if (node.refreshNow() && node.textSelectionStart == plan.startAbs && node.textSelectionEnd == plan.endAbs) break
+            }
+            true
+        } == true
+        if (verified) return RangeOutcome(true, plan.startAbs, plan.endAbs, "ok_node", plan.detail, 1)
+    }
+    return null
 }
 
 /** Runs one phrase/range selection on the IPC pool (blocking editor calls happen off the main thread). */

@@ -17,6 +17,9 @@ const nodeId = value => {
 // Precise keys at the body cursor: line breaks, deletions and caret movement.
 const cursorKeys = new Set(["ENTER","BACKSPACE","DELETE","LEFT","RIGHT","UP","DOWN"]);
 export const BODY_TEXT_LIMIT = 4000;
+// beta.46: a Chrome desktop editor screen exposes its toolbar, page and publish panel controls at
+// once; the old cap of 32 cut the publish-panel controls off the turn.
+export const MAX_DIRECT_CONTROLS = 96;
 // A selected phrase can now span several paragraphs (a summary line and its bullet list), so the
 // quote/format toolbar applies to all of those lines at once.
 export const SELECT_TEXT_LIMIT = 2000;
@@ -37,7 +40,7 @@ export function cancelDue(job) {
 
 export function readTurn(raw, now, deadline, phone=false, operator=false, editorTools=false, turnTtl=TURN_TTL) {
   fields(raw,phone?["turnId","inApp","controls","text","currentApp","apps","bodyInput","editText","retryBodyTurnId","inspectBodyTurnId","pointer","pointText","enterKey"]:["turnId","inApp","controls","text"]);
-  check(typeof raw.inApp==="boolean" && Array.isArray(raw.controls) && raw.controls.length<=32 &&
+  check(typeof raw.inApp==="boolean" && Array.isArray(raw.controls) && raw.controls.length<=MAX_DIRECT_CONTROLS &&
     Array.isArray(raw.text) && raw.text.length<=8,400,"INVALID_TURN");
   if (raw.pointer!==undefined) check(phone && operator && raw.inApp && raw.pointer===true,400,"INVALID_TURN");
   if (raw.pointText!==undefined) check(editorTools && raw.pointer===true && raw.pointText===true,400,"INVALID_TURN");

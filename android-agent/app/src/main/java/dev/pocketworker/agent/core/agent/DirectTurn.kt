@@ -53,11 +53,25 @@ internal class DirectTurn(private val view: Observation, private val app: String
                 candidates[id]=(if (field) "field" else "tap") to label.take(80)
             } else if (text.size<8) text.add(label.take(100))
         }
-        val offered = if (candidates.size<=32) candidates.entries.toList() else candidates.entries.sortedBy {
-            val (kind,label)=it.value
-            if (kind=="field" || isDraftLabel(label) || isPublishLabel(label) || (draftDelete && isDraftDeleteLabel(label))) 0 else 1
-        }.take(32)
+        // beta.46: 32 was too small for Chrome's desktop editor (toolbar + page + publish panel).
+        // Fields and controls of an overlay window (popup/dialog) come first, then publish/draft
+        // buttons, then the rest in tree order.
+        fun priority(entry: Map.Entry<String, Pair<String, String>>): Int {
+            val (id, value) = entry
+            val (kind, label) = value
+            return when {
+                kind == "field" -> 0
+                '~' in id.substringBefore('.') -> 1
+                isDraftLabel(label) || isPublishLabel(label) || (draftDelete && isDraftDeleteLabel(label)) -> 2
+                else -> 3
+            }
+        }
+        val offered = if (candidates.size <= MAX_DIRECT_CONTROLS) candidates.entries.toList() else candidates.entries.sortedBy(::priority).take(MAX_DIRECT_CONTROLS)
         for ((id,control) in offered) controls[id]=control
+    }
+
+    companion object {
+        internal const val MAX_DIRECT_CONTROLS = 96
     }
 
     private val bodyField = view.bodyAnchor?.id?.takeIf { controls[it]?.first == "field" }
