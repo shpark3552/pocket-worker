@@ -478,8 +478,24 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
     ): Observation {
         unlocked()
         if (Build.VERSION.SDK_INT >= 33) clearCache()
-        val root = rootInActiveWindow
-        val pkg = root?.packageName?.toString().orEmpty()
+        var root = rootInActiveWindow
+        var pkg = root?.packageName?.toString().orEmpty()
+        if (root == null || pkg.isEmpty()) {
+            // beta.48: while a system file or photo picker is coming up, rootInActiveWindow can be
+            // missing for a moment (pkg ""). Take the focused/top application window of an allowed
+            // app from the window list instead of reporting an empty screen.
+            val windowList = AccessibilityIpc.orNull("windows", WINDOWS_TIMEOUT_MS) { windows }.orEmpty()
+            val order = fallbackWindowOrder(windowList.map {
+                WindowCandidate(it.id, it.type == AccessibilityWindowInfo.TYPE_APPLICATION, it.layer, it.isFocused,
+                    Rect().also(it::getBoundsInScreen).isEmpty)
+            })
+            for (id in order) {
+                val window = windowList.firstOrNull { it.id == id } ?: continue
+                val candidate = windowRootNow(window) ?: continue
+                val candidatePkg = candidate.packageName?.toString().orEmpty()
+                if (candidatePkg in apps) { root = candidate; pkg = candidatePkg; break }
+            }
+        }
         if (root != null) observedTarget = scopedCommand?.takeIf { pkg in apps }?.let { it to pkg }
         if (pkg !in apps || root == null) {
             enableComposerIme(false)
@@ -688,8 +704,20 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
     }
 
     private fun foregroundPackage(): String? {
-        val root = rootNow() ?: return null
+        // beta.48: rootInActiveWindow can be empty for a moment while a system picker window comes
+        // up; fall back to the focused application window of the same allowed scope.
+        val root = rootNow() ?: currentWindows()
+            .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isFocused }
+            .maxByOrNull { it.layer }?.let { windowRootNow(it) } ?: return null
         return try { root.packageName?.toString() } finally { if (Build.VERSION.SDK_INT < 33) root.recycle() }
+    }
+
+    // beta.48: the active root is taken from the window being operated on when rootInActiveWindow is
+    // briefly empty (a system file/photo picker opening or closing over the app).
+    private fun allowedWindowRoot(pkg: String, windowId: Int): AccessibilityNodeInfo? {
+        val window = currentWindows().firstOrNull { it.id == windowId && it.type == AccessibilityWindowInfo.TYPE_APPLICATION } ?: return null
+        val root = windowRootNow(window) ?: return null
+        return root.takeIf { it.packageName?.toString() == pkg }
     }
 
     override suspend fun openAndConfirm(packageName: String, checkActive: () -> Unit): Boolean =
@@ -758,7 +786,7 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
             return@withContext
         }
         fun changed(reason: String = "Active window or target changed"): Nothing = if (approval == null) throw ScreenChanged(reason) else throw StaleApproval()
-        val active = rootNow() ?: changed()
+        val active = rootNow() ?: allowedWindowRoot(currentView.pkg, currentView.window) ?: changed()
         if (currentView.pkg !in targets || active.windowId != currentView.window || active.packageName?.toString() != currentView.pkg) changed()
         previousApp = currentView.pkg
         previousAt = SystemClock.elapsedRealtime()
@@ -950,28 +978,43 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
                 }
                 // beta.47: choosing the scroll container and checking the point reads observed nodes;
                 // it runs under a hard limit off the main thread.
-                var scrolled = false
-                val path = try {
-                    AccessibilityIpc.call("scroll_check", VALIDATE_TIMEOUT_MS) {
-                        val id = currentView.primaryScrollId()
-                        val container = id?.let { currentView.nodes.getValue(it) }
-                        if (container != null && (!container.refreshNow() || !container.isVisibleToUser || !container.isEnabled ||
-                                !container.isScrollable || !currentView.clearCenter(id))) changed()
-                        val r = container?.screenBounds() ?: active.screenBounds()
-                        if (visiblePoint(currentView.window, r) == null) changed()
-                        if (container != null && native in container.actionList && container.performActionNow(native.id)) {
-                            scrolled = true
-                            Path()
-                        } else {
-                            val x = r.exactCenterX(); val y = r.exactCenterY()
-                            val dx = when (d) { "LEFT" -> r.width() * .23f; "RIGHT" -> -r.width() * .23f; else -> 0f }
-                            val dy = when (d) { "UP" -> r.height() * .23f; "DOWN" -> -r.height() * .23f; else -> 0f }
-                            Path().apply { moveTo(x - dx, y - dy); cubicTo(x - dx * .4f, y - dy * .5f, x + dx * .4f, y + dy * .5f, x + dx, y + dy) }
-                        }
-                    }
-                } catch (e: AccessibilityIpc.HardTimeout) { changed("scroll check timeout: " + e.label) }
-                if (scrolled) return@withContext
-                gesture(path, 380)
+                fun line(r: Rect): Path {
+                    val x = r.exactCenterX(); val y = r.exactCenterY()
+                    val dx = when (d) { "LEFT" -> r.width() * .23f; "RIGHT" -> -r.width() * .23f; else -> 0f }
+                    val dy = when (d) { "UP" -> r.height() * .23f; "DOWN" -> -r.height() * .23f; else -> 0f }
+                    return Path().apply { moveTo(x - dx, y - dy); cubicTo(x - dx * .4f, y - dy * .5f, x + dx * .4f, y + dy * .5f, x + dx, y + dy) }
+                }
+                fun plan(view: Observation, area: Rect): Pair<Boolean, Path> = AccessibilityIpc.call("scroll_check", VALIDATE_TIMEOUT_MS) {
+                    val id = view.primaryScrollId()
+                    val container = id?.let { view.nodes.getValue(it) }
+                    if (container != null && (!container.refreshNow() || !container.isVisibleToUser || !container.isEnabled ||
+                            !container.isScrollable || !view.clearCenter(id))) changed()
+                    val r = container?.screenBounds() ?: area
+                    if (visiblePoint(view.window, r) == null) changed()
+                    if (container != null && native in container.actionList && container.performActionNow(native.id)) true to Path()
+                    else false to line(r)
+                }
+                fun screenReplaced(view: Observation) = view.pkg != currentView.pkg || view.window != currentView.window || view.fingerprint != currentView.fingerprint
+                fun unchangedNow(): Boolean {
+                    val after = try { observe() } catch (_: ManualAction) { null } catch (_: Locked) { null } ?: return false
+                    return !screenReplaced(after)
+                }
+                val (scrolled, path) = try { plan(currentView, active.screenBounds()) }
+                    catch (e: AccessibilityIpc.HardTimeout) { changed("scroll check timeout: " + e.label) }
+                if (!scrolled) gesture(path, 380)
+                // beta.48: right after a 저장 tap a toast or saving state can swallow the first scroll —
+                // the action answers ok but the screen stays exactly the same. Read the screen once
+                // more, and if it is still unchanged after a short wait, scroll one more time before
+                // handing the turn back. A screen that already moved (or is animating) is left alone.
+                if (!unchangedNow()) return@withContext
+                delay(420)
+                val fresh = try { observe() } catch (_: ManualAction) { null } catch (_: Locked) { null } ?: return@withContext
+                if (screenReplaced(fresh)) return@withContext
+                val bounds = fresh.body.optJSONArray("screenBounds")
+                val area = if (bounds != null && bounds.length() == 4) Rect(bounds.getInt(0), bounds.getInt(1), bounds.getInt(2), bounds.getInt(3)) else Rect()
+                val (retried, again) = try { plan(fresh, area) } catch (_: AccessibilityIpc.HardTimeout) { return@withContext }
+                if (!retried) gesture(again, 380)
+                return@withContext
             }
             "TYPE_KEYS" -> {
                 // beta.47: type through the keyboard connection piece by piece so a chip/tag input

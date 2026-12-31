@@ -25,6 +25,15 @@
         <package android:name="com.nhn.android.search" />
         <package android:name="com.coupang.mobile" />
         <package android:name="com.kakao.talk" />
+        <!-- beta.48: system file and photo pickers a file input hands over to. Visible so the
+             phone-operator scope can tell which of them is installed. -->
+        <package android:name="com.google.android.documentsui" />
+        <package android:name="com.android.documentsui" />
+        <package android:name="com.google.android.providers.media.module" />
+        <package android:name="com.android.providers.media.module" />
+        <package android:name="com.android.photopicker" />
+        <package android:name="com.sec.android.gallery3d" />
+        <package android:name="com.samsung.android.gallery.provider" />
     </queries>
 
     <application

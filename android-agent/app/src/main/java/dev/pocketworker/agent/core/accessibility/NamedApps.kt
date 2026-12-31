@@ -13,6 +13,25 @@ internal object NamedApps {
         "com.coupang.mobile" to listOf("쿠팡", "Coupang"),
         "com.kakao.talk" to listOf("카카오톡", "카톡", "KakaoTalk", "Kakao Talk")
     )
+    // beta.48: Android's own file and photo pickers. A page's file input (for example an OGQ sticker
+    // slot) hands over to one of these system screens; none of them has a launcher entry, so the
+    // normal app list never contains them. A phone-operator session adds the installed ones to its
+    // allowed packages so the picker screen can be read and tapped (choose a file or photo, confirm,
+    // go back), and never offers them as apps to open.
+    val pickers: Map<String, String> = linkedMapOf(
+        "com.google.android.documentsui" to "파일 선택",
+        "com.android.documentsui" to "파일 선택",
+        "com.google.android.providers.media.module" to "사진 선택",
+        "com.android.providers.media.module" to "사진 선택",
+        "com.android.photopicker" to "사진 선택",
+        "com.sec.android.gallery3d" to "갤러리",
+        "com.samsung.android.gallery.provider" to "사진 선택"
+    )
+    fun isPickerPackage(pkg: String) = pkg in pickers
+    fun installedPickers(context: Context): Map<String, String> {
+        val pm = context.packageManager
+        return pickers.filterKeys { pkg -> runCatching { pm.getApplicationInfo(pkg, 0) }.isSuccess }
+    }
     private val continuation = Regex("""거기[서에]?|그\s*앱|이어서|방금\s*(열|쓰|사용)|\b(there|same app|that app|continue in it)\b""", RegexOption.IGNORE_CASE)
     private val particles = listOf("에서", "으로", "로", "을", "를", "에", "앱", "열어", "켜줘", "실행")
     private val spaces = Regex("\\s+")
@@ -40,14 +59,17 @@ internal object NamedApps {
         val wanted = normalized(name)
         if (wanted.isEmpty()) return null
         return apps.keys.singleOrNull { pkg ->
-            (aliases[pkg].orEmpty() + apps.getValue(pkg) + pkg).any { normalized(it) == wanted }
+            !isPickerPackage(pkg) && (aliases[pkg].orEmpty() + apps.getValue(pkg) + pkg).any { normalized(it) == wanted }
         }
     }
 
     fun chooser(apps: Map<String,String>): List<String> {
-        val counts = apps.flatMap { (pkg,label) -> (aliases[pkg].orEmpty() + label + pkg).map(::normalized).distinct() }
+        // beta.48: a system picker is never an app to open; it appears only while a page's file
+        // input has handed the screen to it.
+        val openable = apps.filterKeys { !isPickerPackage(it) }
+        val counts = openable.flatMap { (pkg,label) -> (aliases[pkg].orEmpty() + label + pkg).map(::normalized).distinct() }
             .groupingBy { it }.eachCount()
-        return apps.entries.sortedBy { it.value }.map { (pkg,label) ->
+        return openable.entries.sortedBy { it.value }.map { (pkg,label) ->
             if (label.isNotBlank() && counts[normalized(label)] == 1) label else pkg
         }.filter { it.length <= 80 }.take(24)
     }
@@ -66,7 +88,7 @@ internal object NamedApps {
         val privateServices = setOf("android.permission.BIND_AUTOFILL_SERVICE", "android.permission.BIND_CREDENTIAL_PROVIDER_SERVICE",
             "android.permission.BIND_INPUT_METHOD", "android.permission.BIND_ACCESSIBILITY_SERVICE", "android.permission.BIND_VPN_SERVICE")
         val sms = if (phone) android.provider.Telephony.Sms.getDefaultSmsPackage(context) else null
-        return pm.queryIntentActivities(launcher, 0).filter {
+        val apps = pm.queryIntentActivities(launcher, 0).filter {
             val info = it.activityInfo
             info.exported && info.packageName != context.packageName && info.packageName !in homes &&
                 (info.applicationInfo.flags and ApplicationInfo.FLAG_SYSTEM == 0 || info.packageName in aliases || info.packageName in ordinaryBuiltIns)
@@ -79,6 +101,11 @@ internal object NamedApps {
             info != null && info.services.orEmpty().none { it.permission in privateServices } &&
                 info.receivers.orEmpty().none { it.permission == "android.permission.BIND_DEVICE_ADMIN" }
         }.associate { it.activityInfo.packageName to it.loadLabel(pm).toString().take(80) }
+        if (!phone) return apps
+        // beta.48: the installed system file/photo pickers join a phone-operator scope only.
+        val withPickers = LinkedHashMap(apps)
+        for ((pkg, label) in installedPickers(context)) if (pkg !in withPickers) withPickers[pkg] = label
+        return withPickers
     }
 
     fun match(text: String, apps: Map<String, String>, previous: String? = null): Set<String> {
@@ -86,6 +113,7 @@ internal object NamedApps {
         data class Mention(val pkg: String, val range: IntRange)
         val mentions = mutableListOf<Mention>()
         for ((pkg, label) in apps) {
+            if (isPickerPackage(pkg)) continue
             for (name in (aliases[pkg].orEmpty() + label + pkg).map(::normalized).filter(String::isNotEmpty).distinct()) {
                 val pattern = Regex(Regex.escape(name).replace(" ", """\E\s*\Q"""))
                 for (m in pattern.findAll(words)) {

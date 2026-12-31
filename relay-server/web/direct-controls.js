@@ -268,6 +268,9 @@ export function directControls(send,serverNow,readPreview) {
               const wrap=document.createElement("label"),box2=document.createElement("input");
               box2.type="checkbox";wrap.append(box2,document.createTextNode(text(" Type with keys (each , or space makes a chip)"," 키 입력으로 입력 (, 또는 공백마다 칩)")));
               box.append(wrap);keys=box2;
+              const keysHint=document.createElement("p");keysHint.className="keys-hint";
+              keysHint.textContent=text("Put a , or a space after the last tag too — the last word only turns into a chip when a separator follows it.","마지막 태그 뒤에도 , 또는 공백을 넣어야 마지막 단어가 칩으로 변환돼요.");
+              box.append(keysHint);
             }
             bindPhoneText(input,"field-count-"+c.id,[submit],value=>act(keys?.checked?{type:"TYPE_KEYS",nodeId:c.id,text:value}:{type:"TYPE",nodeId:c.id,text:value}));
           }
