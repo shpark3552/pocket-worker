@@ -359,6 +359,7 @@
     <string name="direct_open_retry">Could not confirm that %1$s opened. The session is still active. Try again or open another app.</string>
     <string name="direct_click">Tapping the selected control.</string>
     <string name="direct_type">Entering text in the selected field.</string>
+    <string name="direct_type_keys">Typing into the selected field through the keyboard, one piece and separator at a time.</string>
     <string name="direct_scroll">Scrolling in the shared app.</string>
     <string name="direct_back">Going back in the shared app.</string>
     <string name="direct_refresh">Reading the updated screen.</string>
@@ -419,6 +420,7 @@
     <string name="direct_action_timeout">The action did not answer in time, so the current screen was read again. Nothing was typed or tapped yet.</string>
     <string name="node_action_unanswered">The button did not answer in time.</string>
     <string name="direct_action_unanswered">The button did not answer in time, so the current screen was read again. Check whether it took effect before continuing.</string>
+    <string name="direct_check_timeout">Checking the screen took too long, so the current screen was read again. Nothing was typed or tapped yet.</string>
     <string name="direct_delete">Deleting characters before the post body cursor.</string>
     <string name="direct_replace">Replacing the phrase before the post body cursor.</string>
     <string name="direct_key">Pressing a key at the post body cursor.</string>

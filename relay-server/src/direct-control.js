@@ -68,6 +68,9 @@ export function readAction(input) {
   switch(type) {
     case "CLICK": fields(input,["type","nodeId"]); return {type,nodeId:nodeId(input.nodeId)};
     case "TYPE": fields(input,["type","nodeId","text"]); return {type,nodeId:nodeId(input.nodeId),text:string(input.text,BODY_TEXT_LIMIT)};
+    // beta.47: type a field through the keyboard connection piece by piece so a chip/tag input gets
+    // every separator (comma, space, Enter) as its own event.
+    case "TYPE_KEYS": fields(input,["type","nodeId","text"]); return {type,nodeId:nodeId(input.nodeId),text:string(input.text,BODY_TEXT_LIMIT)};
     case "KEY": fields(input,["type","key"]);
       check(typeof input.key==="string" && cursorKeys.has(input.key),400,"INVALID_KEY");
       return {type,key:input.key};
@@ -140,7 +143,8 @@ export async function submitAction(relay,job,data,now) {
   if (action.type==="ENTER") check(phone && job.operator && turn.enterKey===true,409,"CONTROL_NOT_OFFERED");
   if (action.type==="TYPE_BODY") check(phone && job.operator && turn.bodyInput===true,409,"CONTROL_NOT_OFFERED");
   if (["DELETE_CHARS","REPLACE_TEXT","KEY","MOVE_CURSOR","SELECT_TEXT","SELECT_RANGE"].includes(action.type)) check(phone && job.operator && turn.editText===true,409,"CONTROL_NOT_OFFERED");
-  if (action.nodeId) check(turn.controls.some(c=>c.id===action.nodeId && c.kind===(action.type==="TYPE"?"field":"tap")),409,"CONTROL_NOT_OFFERED");
+  if (action.nodeId) check(turn.controls.some(c=>c.id===action.nodeId && c.kind===((action.type==="TYPE"||action.type==="TYPE_KEYS")?"field":"tap")),409,"CONTROL_NOT_OFFERED");
+  if (action.type==="TYPE_KEYS") check(phone && job.operator,409,"CONTROL_NOT_OFFERED");
   const ws=relay.socket(job.deviceId);
   const capabilities=ws?.deserializeAttachment();
   check(capabilities?.direct===true && (!phone || capabilities.phoneControl===true) && (!job.operator || capabilities.operator===true),409,"DIRECT_WORKER_UNAVAILABLE");

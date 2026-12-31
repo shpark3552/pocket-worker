@@ -103,13 +103,18 @@ private fun <T> AgentAccessibilityService.withEditorDetails(view: Observation, r
     val flag = AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
     val added = info.flags and flag == 0
     try {
-        if (added) applyServiceInfo(info.apply { flags = flags or flag })
-        clearCache()
-        unlocked()
-        val root = rootNow() ?: throw ScreenChanged()
-        if (root.windowId != view.window || root.packageName?.toString() != view.pkg) throw ScreenChanged()
-        read(root)
-    } finally {
+        // beta.47: the whole editor tree read (getChild walk, focus lookups) runs on the IPC pool
+        // with a hard limit, so a busy editor can never block the caller indefinitely.
+        AccessibilityIpc.call("editor_details", EDITOR_DETAILS_TIMEOUT_MS) {
+            if (added) applyServiceInfo(info.apply { flags = flags or flag })
+            clearCache()
+            unlocked()
+            val root = rootNow() ?: throw ScreenChanged()
+            if (root.windowId != view.window || root.packageName?.toString() != view.pkg) throw ScreenChanged()
+            read(root)
+        }
+    } catch (e: AccessibilityIpc.HardTimeout) { throw ScreenChanged("editor details timeout: " + e.label) }
+    finally {
         if (added) serviceInfo?.let { current -> applyServiceInfo(current.apply { flags = flags and flag.inv() }) }
         clearCache()
     }

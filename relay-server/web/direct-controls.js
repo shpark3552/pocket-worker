@@ -261,7 +261,15 @@ export function directControls(send,serverNow,readPreview) {
           for(const c of turn.controls.filter(c=>c.kind==="field")){
             const box=group(text("Enter text on phone","텍스트 입력")),input=entry(c.label,box);
             const submit=button(text("Type in "+c.label,c.label+" 입력"),null,box);
-            bindPhoneText(input,"field-count-"+c.id,[submit],value=>act({type:"TYPE",nodeId:c.id,text:value}));
+            // beta.47: tag/chip inputs turn each comma, space or Enter into a chip. Typing through the
+            // keyboard connection sends those separators as their own input events.
+            let keys=null;
+            if(/태그|tag|키워드|keyword|chip|칩/i.test(c.label)){
+              const wrap=document.createElement("label"),box2=document.createElement("input");
+              box2.type="checkbox";wrap.append(box2,document.createTextNode(text(" Type with keys (each , or space makes a chip)"," 키 입력으로 입력 (, 또는 공백마다 칩)")));
+              box.append(wrap);keys=box2;
+            }
+            bindPhoneText(input,"field-count-"+c.id,[submit],value=>act(keys?.checked?{type:"TYPE_KEYS",nodeId:c.id,text:value}:{type:"TYPE",nodeId:c.id,text:value}));
           }
           if(bodyInput) {
             const box=group(text("Enter text on phone","텍스트 입력"));

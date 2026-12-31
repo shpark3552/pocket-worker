@@ -185,7 +185,7 @@ internal fun revalidateAction(action: JSONObject, before: Observation, now: Obse
         if (before.body.optBoolean("truncated") || now.body.optBoolean("truncated") || controls.isEmpty() || controls != now.navigationControls()) throw ScreenChanged()
         return action
     }
-    if (type != "CLICK" && type != "TYPE") throw ScreenChanged()
+    if (type != "CLICK" && type != "TYPE" && type != "TYPE_KEYS") throw ScreenChanged()
     val oldId = intendedNodeId(action, before) ?: throw ScreenChanged()
     val original = before.nodes[oldId] ?: throw ScreenChanged()
     if (!original.isEnabled) throw ScreenChanged()
@@ -202,6 +202,7 @@ internal fun revalidateAction(action: JSONObject, before: Observation, now: Obse
     if (original != current && (original.viewIdResourceName.isNullOrBlank() ||
             before.body.optBoolean("truncated") || now.body.optBoolean("truncated"))) throw ScreenChanged()
     if (type == "TYPE" && (current.isPassword || (!current.isInputField() && !(oldId==before.bodyAnchor?.id && newId==now.bodyAnchor?.id)))) throw ScreenChanged()
+    if (type == "TYPE_KEYS" && (current.isPassword || !current.isInputField())) throw ScreenChanged()
     return JSONObject(action.toString()).apply {
         remove("x")
         remove("y")

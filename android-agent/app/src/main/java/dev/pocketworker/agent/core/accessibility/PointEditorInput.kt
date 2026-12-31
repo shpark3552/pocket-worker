@@ -184,3 +184,63 @@ internal suspend fun AgentAccessibilityService.typeAtPoint(source: Observation, 
         if (verified!=true) throw ManualAction(R.string.body_unverified)
     } finally { activeBodyWindow=previous }
 }
+
+/**
+ * beta.47: types into an ordinary input field through the keyboard connection, piece by piece, so a
+ * chip/tag input gets each separator (comma, space, Enter) as its own input event and turns every
+ * tag into a chip. ACTION_SET_TEXT was seen to merge "태그1,태그2,…" into one string on chip inputs
+ * and Enter through the IME action button submitted the form instead of making a chip.
+ * Nothing is sent unless the keyboard is bound to this package's field, and the text is verified to
+ * be no longer sitting in the field as one unseparated string.
+ */
+@RequiresApi(33)
+internal suspend fun AgentAccessibilityService.typeWithKeys(source: Observation, action: JSONObject, fieldId: String) {
+    val text = action.getString("text")
+    if (text.isEmpty() || text.length > 4000) throw ManualAction(R.string.no_field)
+    val node = source.nodes[fieldId] ?: throw ScreenChanged()
+    if (source.pkg.isEmpty() || node.isPassword || !node.isInputField()) throw ScreenChanged()
+    enableComposerIme(true)
+    fun bound(): Boolean {
+        val info = inputMethod?.currentInputEditorInfo ?: return false
+        return info.packageName == source.pkg && inputMethod?.currentInputConnection != null
+    }
+    suspend fun awaitBinding(timeout: Long): Boolean = withTimeoutOrNull(timeout) {
+        while (!bound()) { unlocked(); delay(80) }
+        true
+    } == true
+    var ready = awaitBinding(250)
+    if (!ready) {
+        node.performActionNow(AccessibilityNodeInfo.ACTION_FOCUS)
+        ready = awaitBinding(700)
+    }
+    if (!ready) {
+        val bounds = node.screenBounds()
+        val point = Point(bounds.centerX(), bounds.centerY())
+        if (bounds.isEmpty || !source.clearPoint(fieldId, point.x, point.y) || !bodyPointVisible(source.window, point)) throw ScreenChanged()
+        gesture(Path().apply { moveTo(point.x.toFloat(), point.y.toFloat()) }, 75)
+        ready = awaitBinding(2200)
+    }
+    if (!ready) throw ManualAction(R.string.no_field)
+    val connection = inputMethod?.currentInputConnection ?: throw ManualAction(R.string.no_field)
+    val pieces = ArrayList<String>()
+    val buffer = StringBuilder()
+    for (ch in text) {
+        if (ch == ',' || ch == ' ' || ch == '\n') {
+            if (buffer.isNotEmpty()) { pieces.add(buffer.toString()); buffer.setLength(0) }
+            pieces.add(ch.toString())
+        } else buffer.append(ch)
+    }
+    if (buffer.isNotEmpty()) pieces.add(buffer.toString())
+    if (pieces.size > 400) throw ManualAction(R.string.text_unconfirmed)
+    for (piece in pieces) {
+        val ok = if (piece == "\n") connection.sendKeyIpc(KeyEvent.KEYCODE_ENTER) else connection.commitTextIpc(piece, 1)
+        if (!ok) throw ManualAction(R.string.text_unconfirmed)
+        delay(if (piece == " " || piece == "," || piece == "\n") 110 else 45)
+    }
+    delay(220)
+    if (node.refreshNow()) {
+        val after = node.text?.toString().orEmpty()
+        if (after.isNotEmpty() && after == text.trim() && (text.contains(',') || text.contains(' ') || text.contains('\n')))
+            throw ManualAction(R.string.text_unconfirmed)
+    }
+}

@@ -110,7 +110,12 @@ internal class PointerLayout private constructor(
                     }
                     val editable = node.isInputField()
                     val clickAction = AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK in node.actionList
-                    val risk = node.controlRisk(composer, confirm, reward, draftDelete, view.pkg == BLOG_APP_PACKAGE, finalPublish)
+                    // beta.47: dialog context comes from the observation snapshot (paths match the live
+                    // walk), so controlRisk does not climb live parent/child IPC inside the layout read.
+                    val known = path in view.nodes
+                    val promptCtx = if (known) view.confirmPromptAround(path) else null
+                    val editCtx = if (known && view.pkg == BLOG_APP_PACKAGE) view.editDialogContextAround(path) else null
+                    val risk = node.controlRisk(composer, confirm, reward, draftDelete, view.pkg == BLOG_APP_PACKAGE, finalPublish, promptCtx, editCtx)
                     val bottom = bounds.centerY() >= window.top + window.height() * 4 / 5
                     val name = label ?: if (startsButton) view.clickControl(path)?.label else null
                     val dismiss = ordinaryNavigation(name, resource, bottom = false)
@@ -142,7 +147,10 @@ internal class PointerLayout private constructor(
                             editable, node.isPassword)
                         val guarded = if (contentBlock || inertText) null else
                             guardedTapRisk(risk, interactive || clickAction, node.childCount, parentButton != null)
-                        if (guarded != null) blocked.add(TapGuard(area,role,guarded,path,row,bounds,!interactive && node.childCount > 0,rewardPrompt,offer,
+                        // beta.47: an AMOUNT guard only belongs to a control that can itself be pressed;
+                        // a plain label inside a clickable area (slot number, drop-zone notice) is not a price button.
+                        val actionable = if (guarded == ControlRisk.AMOUNT && !interactive && !clickAction) null else guarded
+                        if (actionable != null) blocked.add(TapGuard(area,role,actionable,path,row,bounds,!interactive && node.childCount > 0,rewardPrompt,offer,
                             label = (label ?: name)?.take(40), draftCandidate = draftCandidate))
                     }
                 }

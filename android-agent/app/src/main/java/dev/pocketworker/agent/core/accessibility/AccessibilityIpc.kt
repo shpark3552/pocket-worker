@@ -63,6 +63,12 @@ internal const val IME_TIMEOUT_MS = 2_000L
 internal const val GESTURE_DISPATCH_TIMEOUT_MS = 1_500L
 internal const val POINTER_LAYOUT_TIMEOUT_MS = 2_500L
 internal const val RANGE_SELECTION_TIMEOUT_MS = 4_000L
+// beta.47: checks that read or validate the observed nodes (revalidateAction, approvalSummary,
+// button guard, dialog context, click-block) run as one guarded call with this hard limit, so a
+// synchronous accessibility getter that never answers can only cost one retry, never the session.
+internal const val VALIDATE_TIMEOUT_MS = 2_500L
+internal const val TURN_TIMEOUT_MS = 4_000L
+internal const val EDITOR_DETAILS_TIMEOUT_MS = 4_500L
 // observe(): a whole read is abandoned after this hard limit; inside it, the walk stops itself earlier
 // (a WebView subtree gets its own, shorter budget).
 internal const val OBSERVE_HARD_TIMEOUT_MS = 4_000L

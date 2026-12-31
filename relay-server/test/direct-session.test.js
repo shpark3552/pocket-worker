@@ -343,6 +343,11 @@ test("cursor text edit actions are bounded", async ()=>{
   assert.throws(()=>readAction({type:"SELECT_TEXT",find:"x".repeat(2001)}));
   assert.equal(readAction({type:"TYPE_BODY",text:"가".repeat(4000)}).text.length,4000);
   assert.throws(()=>readAction({type:"TYPE_BODY",text:"가".repeat(4001)}));
+  // beta.47: keyboard-typed field text (chip/tag separators) carries a nodeId and text like TYPE.
+  assert.deepEqual(readAction({type:"TYPE_KEYS",nodeId:"r.2",text:"공정위문구,체험단 리뷰"}),{type:"TYPE_KEYS",nodeId:"r.2",text:"공정위문구,체험단 리뷰"});
+  assert.throws(()=>readAction({type:"TYPE_KEYS",nodeId:"r.2"}));
+  assert.throws(()=>readAction({type:"TYPE_KEYS",nodeId:"bad id",text:"x"}));
+  assert.throws(()=>readAction({type:"TYPE_KEYS",nodeId:"r.2",text:"가".repeat(4001)}));
 });
 
 test("phone previews accept 1280px pictures and reject oversized frames", async ()=>{

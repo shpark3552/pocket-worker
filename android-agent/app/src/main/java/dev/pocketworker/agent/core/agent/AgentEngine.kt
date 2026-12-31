@@ -129,18 +129,28 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
     }
 
     private suspend fun nextDirect(service: AgentDevice, view: Observation, apps: Map<String, String>): JSONObject {
-        val canPoint = directSession && phoneOperator && command.optBoolean("supportsPointer") && service.pointerAvailable(view)
-        val turn = DirectTurn(view, if (phoneControl) null else apps.keys.single(), apps.takeIf { phoneControl }, pointAtBody = canPoint)
+        // beta.47: building the turn reads the observed nodes (anchors, editor controls, pointer
+        // availability). It runs as one guarded call so a stuck node getter ends the turn with a
+        // fresh observation instead of freezing the session.
+        val canPoint = directSession && phoneOperator && command.optBoolean("supportsPointer") &&
+            (try { AccessibilityIpc.call("pointer_ready", TURN_TIMEOUT_MS) { service.pointerAvailable(view) } }
+             catch (e: AccessibilityIpc.HardTimeout) { false })
+        val turn = try {
+            AccessibilityIpc.call("turn", TURN_TIMEOUT_MS) { DirectTurn(view, if (phoneControl) null else apps.keys.single(), apps.takeIf { phoneControl }, pointAtBody = canPoint) }
+        } catch (e: AccessibilityIpc.HardTimeout) { throw ScreenChanged("turn timeout: " + e.label) }
         val until = if (persistentDirect) null else android.os.SystemClock.elapsedRealtime() +
             (if (directSession) DIRECT_TURN_WAIT_MS else 180_000L)
         val status = directRetryHint ?: t(R.string.direct_ready,directApp ?: apps[view.pkg] ?: t(R.string.direct_phone))
-        val screen = turn.packet()
+        val screen = try { AccessibilityIpc.call("turn_packet", TURN_TIMEOUT_MS) { turn.packet() } }
+            catch (e: AccessibilityIpc.HardTimeout) { throw ScreenChanged("turn_packet timeout: " + e.label) }
         val pointer = canPoint && screen.optBoolean("inApp")
         if (pointer) screen.put("pointer",true)
         if (directSession && phoneOperator && command.optBoolean("supportsEditorTools") && screen.optBoolean("inApp")) {
             if (pointer && !screen.optBoolean("bodyInput")) screen.put("pointText",true)
             if (screen.optBoolean("bodyInput") || screen.optBoolean("editText")) screen.put("editText",true)
-            if (service.canEnter(view)) screen.put("enterKey",true)
+            val enterOk = try { AccessibilityIpc.call("can_enter", TURN_TIMEOUT_MS) { service.canEnter(view) } }
+                catch (e: AccessibilityIpc.HardTimeout) { false }
+            if (enterOk) screen.put("enterKey",true)
         }
         if (directRetryHint != null && command.optBoolean("supportsBodyRetry") && screen.optBoolean("bodyInput")) {
             lastBodyTurn?.let { screen.put("retryBodyTurnId", it) }
@@ -254,6 +264,9 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
             "SELECT_RANGE" -> isDirect && phoneOperator && keys == setOf("type", "from", "to") && text("from", 200) && text("to", 200)
             "POINTER_TAP" -> point && keys==setOf("type","x","y","previewId")
             "TYPE" -> keys == setOf("type","text","nodeId") && text("text",8000) && text("nodeId",160)
+            // beta.47: a field typed through the keyboard connection (commitText per piece and a key/character
+            // event for each separator) so tag chip inputs turn each tag into a chip.
+            "TYPE_KEYS" -> isDirect && phoneOperator && keys == setOf("type","text","nodeId") && text("text",4000) && text("nodeId",160)
             "SCROLL" -> keys == setOf("type","dir") && a.optString("dir") in listOf("UP","DOWN","LEFT","RIGHT")
             "HOME" -> usesPhoneApps && keys == setOf("type")
             "BACK" -> keys == setOf("type")
@@ -530,13 +543,42 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
                         "WAIT" -> { report("RUNNING",description); delay(action.getLong("ms")) }
                         else -> {
                             val fresh = service.observe()
-                            val live = revalidateAction(action, o, fresh)
-                            val summary = service.approvalSummary(live, fresh)
-                            if (o.fingerprint != fresh.fingerprint && summary == null && service.approvalSummary(action, o) != null) throw ScreenChanged()
+                            // beta.47: revalidate + approval summary read the observed nodes. A hard
+                            // limit (VALIDATE_TIMEOUT_MS) makes a stuck getter end in a fresh
+                            // observation with a hint, never in a frozen session.
+                            val live: JSONObject
+                            val summary: String?
+                            try {
+                                val checked = AccessibilityIpc.call("revalidate", VALIDATE_TIMEOUT_MS) {
+                                    val candidate = revalidateAction(action, o, fresh)
+                                    candidate to service.approvalSummary(candidate, fresh)
+                                }
+                                live = checked.first
+                                summary = checked.second
+                            } catch (e: AccessibilityIpc.HardTimeout) {
+                                DiagLog.record("validate_timeout", "step" to step, "type" to type, "label" to e.label, "ms" to e.timeoutMs)
+                                directRetryHint = t(R.string.direct_check_timeout)
+                                ledger("observing")
+                                throw ScreenChanged("check timeout: " + e.label)
+                            }
+                            if (o.fingerprint != fresh.fingerprint && summary == null) {
+                                val oldSummary = AccessibilityIpc.orNull("revalidate_old", VALIDATE_TIMEOUT_MS) { service.approvalSummary(action, o) }
+                                if (oldSummary != null) throw ScreenChanged()
+                            }
                             var approval: ApprovalBinding? = null
                             if (summary != null) {
                                 if (directSession) {
-                                    if (type == "CLICK") fresh.recoverableClickBlock(live)?.let { throw it }
+                                    if (type == "CLICK") {
+                                        val block = try {
+                                            AccessibilityIpc.call("click_block", VALIDATE_TIMEOUT_MS) { fresh.recoverableClickBlock(live) }
+                                        } catch (e: AccessibilityIpc.HardTimeout) {
+                                            DiagLog.record("validate_timeout", "step" to step, "type" to type, "label" to e.label, "ms" to e.timeoutMs)
+                                            directRetryHint = t(R.string.direct_check_timeout)
+                                            ledger("observing")
+                                            throw ScreenChanged("click block timeout: " + e.label)
+                                        }
+                                        block?.let { throw it }
+                                    }
                                     report("CANCELLED",t(R.string.direct_local_step))
                                     ledger("done")
                                     return

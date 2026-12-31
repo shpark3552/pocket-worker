@@ -170,16 +170,33 @@ private val finalDeleteAction = Regex("""탈퇴|회원\s*탈퇴|계정\s*(?:삭�
 private val moneyExempt = Regex("""결제\s*(?:수단|정보|내역|방법|예정|혜택|쿠폰|포인트|일|기한)|주문\s*내역|구매\s*(?:평|후기|내역|조건|혜택|목록)|송금\s*(?:내역|수단|정보)|이체\s*(?:내역|정보)""", RegexOption.IGNORE_CASE)
 private val moneyActionCue = Regex("""결제|송금|이체|출금|바로\s*구매|구매\s*하기|구매\s*확정|주문\s*(?:하기|확정|완료)""", RegexOption.IGNORE_CASE)
 private val englishMoneyAction = Regex("""\b(?:pay|payment|checkout|place order|buy now|purchase|transfer|withdraw)\b""", RegexOption.IGNORE_CASE)
+// beta.47: a URL, a domain or an address-bar suggestion row ("pay.naver.com/pc/history …") is not a
+// payment button. Only the caption of a real control is checked, never a web address in its text.
+private val urlLike = Regex(
+    """(?:[a-z][a-z0-9+.-]*://|\bwww\.|(?:^|[\s(])[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|net|org|kr|me|io|app|dev|shop|store|site|us|uk|jp|cn|info|biz|tv|ai|co\.kr|or\.kr|go\.kr|ac\.kr)(?:[/:?#\s]|$)|(?:^|[\s(])[\w-]+\.[a-z]{2,}(?:[/:?#]|$)|^/[\w#?=&%./-]*$)""",
+    RegexOption.IGNORE_CASE)
+internal fun looksLikeUrl(text: String): Boolean {
+    val value = text.trim()
+    return value.isNotEmpty() && urlLike.containsMatchIn(value)
+}
+// beta.47: OGQ 크레딧 같은 C 금액("빠른 심사 등록 40C")은 실제 돈이 나가는 유료 동작이다.
+private val creditAmount = Regex("""(?<![\w.,])\d[\d,]*\s?C(?![A-Za-z0-9])""")
+private val creditActionCue = Regex("""등록|심사|구매|결제|주문|신청|충전|사용|해금|열기|승인|구독""")
 internal fun isFinalMoneyAction(label: String): Boolean {
     val text = label.buttonCaption()
-    // "N Pay" is a brand name; only a standalone Pay/payment wording is a money action.
-    if (englishMoneyAction.containsMatchIn(payBrand.replace(text, "NPay"))) return true
+    if (looksLikeUrl(text)) return false
+    // "N Pay" is a brand name; only a standalone Pay/payment wording on a short control caption is a money action.
+    val english = payBrand.replace(text, "NPay")
+    if (english.length <= 40 && englishMoneyAction.containsMatchIn(english)) return true
     val compact = text.compact()
     if (compact.isEmpty() || compact.length > 40) return false
     if (moneyExempt.containsMatchIn(compact)) return false
+    if (creditAmount.containsMatchIn(text) && creditActionCue.containsMatchIn(compact)) return true
     return moneyActionCue.containsMatchIn(compact) || compact in setOf("구매", "주문")
 }
-private val amountOnlyLabel = Regex("""^(?:[₩$€£]?\d[\d,.]*(?:원|p|포인트)?|[₩$€£]\d[\d,.]*)$""")
+// beta.47: a bare number ("5", "01") is a count or a slot label, not a price. An AMOUNT control must
+// carry an explicit money unit (원, ₩/$, USD, OGQ C credit).
+private val amountOnlyLabel = Regex("""^(?:[₩$€£]\s?\d[\d,.]*(?:원|usd|c|크레딧)?|usd\s?\d[\d,.]*|\d[\d,.]*(?:원|usd|c|크레딧))$""", RegexOption.IGNORE_CASE)
 internal fun isAmountOnlyLabel(label: String) = label.buttonCaption().compact().let { it.isNotEmpty() && it.length <= 16 && amountOnlyLabel.matches(it) }
 private val price = Regex("""\d[\d,.]*\s*원|[₩$€£]\s*\d""")
 private val ordinaryPrompt = Regex("""(?:확인|제출|등록|신청)(?:하기)?|(?:ok|yes|confirm|submit|register)(?: now)?""", RegexOption.IGNORE_CASE)

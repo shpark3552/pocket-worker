@@ -607,7 +607,7 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
             if (!phoneOperator || o.cursorBody == null || o.operatorNeedsOwner(action, null)) throw ScreenChanged()
             return null
         }
-        if (type !in setOf("CLICK", "TYPE", "BACK", "SCROLL")) return null
+        if (type !in setOf("CLICK", "TYPE", "TYPE_KEYS", "BACK", "SCROLL")) return null
         val node = target(action, o)
         val selected = intendedNodeId(action, o)
         val click = if (type == "CLICK") {
@@ -738,9 +738,16 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
         val currentView = if (approval == null) observe() else try { observe() }
             catch (e: ManualAction) { throw StaleApproval() } catch (e: Locked) { throw StaleApproval() }
         val live = if (approval == null) {
-            revalidateAction(action, o, currentView).also {
-                if (approvalSummary(it, currentView) != null) throw ScreenChanged()
-            }
+            // beta.47: revalidate + approval summary run under a hard limit (VALIDATE_TIMEOUT_MS) off
+            // the main thread, so a synchronous node getter that never answers cannot freeze the
+            // service main loop; the action is dropped and the screen is read again instead.
+            try {
+                AccessibilityIpc.call("perform_check", VALIDATE_TIMEOUT_MS) {
+                    val checked = revalidateAction(action, o, currentView)
+                    if (approvalSummary(checked, currentView) != null) throw ScreenChanged()
+                    checked
+                }
+            } catch (e: AccessibilityIpc.HardTimeout) { throw ScreenChanged("perform check timeout: " + e.label) }
         } else {
             approval.verify(currentView.fingerprint == o.fingerprint, runCatching { buttonLabel(action, currentView) }.getOrNull())
             action
@@ -789,15 +796,25 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
                 check(backOk)
             }
             "CLICK" -> {
-                val expected = buttonLabel(live, currentView) ?: changed()
+                val expected = try { AccessibilityIpc.call("button_label", VALIDATE_TIMEOUT_MS) { buttonLabel(live, currentView) } }
+                    catch (e: AccessibilityIpc.HardTimeout) { changed("label timeout: " + e.label) } ?: changed()
                 fun checkedControl(): Pair<Observation, ClickControl> {
                     val latest = try { observe() } catch (e: Locked) { if (approval != null) throw StaleApproval() else throw e }
                         catch (e: ManualAction) { if (approval != null) throw StaleApproval() else throw e }
-                    val click = if (approval == null) revalidateAction(live, currentView, latest) else live
-                    val control = intendedNodeId(click, latest)?.let(latest::clickControl) ?: changed()
-                    if (control.label != expected) changed("Button label changed")
-                    if (approval != null) approval.verify(latest.fingerprint == currentView.fingerprint, control.label)
-                    else if (approvalSummary(click, latest) != null) changed()
+                    // beta.47: the re-check reads and revalidates observed nodes; it runs under a hard
+                    // limit off the main thread so a stuck getter ends in ScreenChanged (fresh read).
+                    fun check(): ClickControl {
+                        val click = if (approval == null) revalidateAction(live, currentView, latest) else live
+                        val control = intendedNodeId(click, latest)?.let(latest::clickControl) ?: changed()
+                        if (control.label != expected) changed("Button label changed")
+                        if (approval != null) approval.verify(latest.fingerprint == currentView.fingerprint, control.label)
+                        else if (approvalSummary(click, latest) != null) changed()
+                        return control
+                    }
+                    val control = if (approval == null) {
+                        try { AccessibilityIpc.call("click_check", VALIDATE_TIMEOUT_MS) { check() } }
+                        catch (e: AccessibilityIpc.HardTimeout) { changed("check timeout: " + e.label) }
+                    } else check()
                     return latest to control
                 }
                 val (view, button) = checkedControl()
@@ -924,12 +941,6 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
                 catch (_: ManualAction) { throw ManualAction(R.string.text_unconfirmed) }
             }
             "SCROLL" -> {
-                val id = currentView.primaryScrollId()
-                val container = id?.let { currentView.nodes.getValue(it) }
-                if (container != null && (!container.refreshNow() || !container.isVisibleToUser || !container.isEnabled ||
-                        !container.isScrollable || !currentView.clearCenter(id))) changed()
-                val r = container?.screenBounds() ?: active.screenBounds()
-                if (visiblePoint(currentView.window, r) == null) changed()
                 val d = live.getString("dir")
                 val native = when (d) {
                     "LEFT" -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT
@@ -937,20 +948,48 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
                     "UP" -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP
                     else -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN
                 }
-                if (container != null && native in container.actionList && container.performActionNow(native.id)) return@withContext
-                val x = r.exactCenterX(); val y = r.exactCenterY()
-                val dx = when (d) { "LEFT" -> r.width() * .23f; "RIGHT" -> -r.width() * .23f; else -> 0f }
-                val dy = when (d) { "UP" -> r.height() * .23f; "DOWN" -> -r.height() * .23f; else -> 0f }
-                val path = Path().apply { moveTo(x - dx, y - dy); cubicTo(x - dx * .4f, y - dy * .5f, x + dx * .4f, y + dy * .5f, x + dx, y + dy) }
+                // beta.47: choosing the scroll container and checking the point reads observed nodes;
+                // it runs under a hard limit off the main thread.
+                var scrolled = false
+                val path = try {
+                    AccessibilityIpc.call("scroll_check", VALIDATE_TIMEOUT_MS) {
+                        val id = currentView.primaryScrollId()
+                        val container = id?.let { currentView.nodes.getValue(it) }
+                        if (container != null && (!container.refreshNow() || !container.isVisibleToUser || !container.isEnabled ||
+                                !container.isScrollable || !currentView.clearCenter(id))) changed()
+                        val r = container?.screenBounds() ?: active.screenBounds()
+                        if (visiblePoint(currentView.window, r) == null) changed()
+                        if (container != null && native in container.actionList && container.performActionNow(native.id)) {
+                            scrolled = true
+                            Path()
+                        } else {
+                            val x = r.exactCenterX(); val y = r.exactCenterY()
+                            val dx = when (d) { "LEFT" -> r.width() * .23f; "RIGHT" -> -r.width() * .23f; else -> 0f }
+                            val dy = when (d) { "UP" -> r.height() * .23f; "DOWN" -> -r.height() * .23f; else -> 0f }
+                            Path().apply { moveTo(x - dx, y - dy); cubicTo(x - dx * .4f, y - dy * .5f, x + dx * .4f, y + dy * .5f, x + dx, y + dy) }
+                        }
+                    }
+                } catch (e: AccessibilityIpc.HardTimeout) { changed("scroll check timeout: " + e.label) }
+                if (scrolled) return@withContext
                 gesture(path, 380)
+            }
+            "TYPE_KEYS" -> {
+                // beta.47: type through the keyboard connection piece by piece so a chip/tag input
+                // receives each separator (comma, space, Enter) as its own input event.
+                val fieldId = intendedNodeId(live, currentView) ?: changed()
+                typeWithKeys(currentView, live, fieldId)
             }
         }
         if (phoneOperator && type in setOf("CLICK","POINTER_TAP","BACK")) {
             // Give outbound links time to start another activity without delaying routine editor taps.
-            val offer = currentView.panes.any(::isBenefitSurface) || currentView.nodes.values.any { node ->
-                node.text?.toString()?.let(::isBenefitSurface) == true ||
-                    node.contentDescription?.toString()?.let(::isBenefitSurface) == true
-            }
+            val offer = try {
+                AccessibilityIpc.call("nav_offer", VALIDATE_TIMEOUT_MS) {
+                    currentView.panes.any(::isBenefitSurface) || currentView.nodes.values.any { node ->
+                        node.text?.toString()?.let(::isBenefitSurface) == true ||
+                            node.contentDescription?.toString()?.let(::isBenefitSurface) == true
+                    }
+                }
+            } catch (e: AccessibilityIpc.HardTimeout) { false }
             val wait = when {
                 offer && type != "BACK" -> 1650L
                 type == "BACK" -> 650L

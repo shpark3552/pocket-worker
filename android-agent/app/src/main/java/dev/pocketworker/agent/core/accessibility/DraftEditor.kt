@@ -110,7 +110,7 @@ internal fun Observation.allowsPublishConfirmation(chrome: List<String> = editor
 internal fun Observation.confirmPrompts(chrome: List<String> = editorChrome() + panes): Boolean =
     panes.any { finalConfirmPrompt.containsMatchIn(it) }
 
-internal fun AccessibilityNodeInfo.controlRisk(composer: Boolean, confirm: Boolean, rewardGroup: Boolean, draftDelete: Boolean = false, allowEditConfirm: Boolean = false, finalPublish: Boolean = false): ControlRisk? {
+internal fun AccessibilityNodeInfo.controlRisk(composer: Boolean, confirm: Boolean, rewardGroup: Boolean, draftDelete: Boolean = false, allowEditConfirm: Boolean = false, finalPublish: Boolean = false, promptContext: Boolean? = null, editContext: List<String>? = null): ControlRisk? {
     val field = isInputField()
     val captions = listOfNotNull(contentDescription, hintText, if (field) null else text)
         .map { it.toString().buttonCaption() }
@@ -119,11 +119,13 @@ internal fun AccessibilityNodeInfo.controlRisk(composer: Boolean, confirm: Boole
         field && (fieldRisk.containsMatchIn(resource) || captions.any(fieldRisk::containsMatchIn))) return ControlRisk.PROTECTED
     val container = !isClickable && !isCheckable && !field && childCount > 0
     // beta.46: a 확인 inside the blog app's category/tag editing dialog only confirms the edit.
+    // beta.47: the dialog context comes from the walked observation tree when the caller has one,
+    // so no synchronous getChild()/parent IPC runs inside the validation path.
     val editOk = allowEditConfirm && captions.any(::isEditConfirmLabel) &&
-        editDialogConfirmAllowed(packageName?.toString().orEmpty(), editDialogContextTexts(), captions.first(::isEditConfirmLabel))
+        editDialogConfirmAllowed(packageName?.toString().orEmpty(), editContext ?: editDialogContextTexts(), captions.first(::isEditConfirmLabel))
     // A 확인/제출/신청 button is prompted only when the dialog around this node asks to confirm a
     // final payment, account delete or publish.
-    val promptCue = captions.any(::isOrdinaryPromptLabel) && finalConfirmContextTexts()
+    val promptCue = captions.any(::isOrdinaryPromptLabel) && (promptContext ?: finalConfirmContextTexts())
     val publishCtx = finalPublish
     val risk = captions.mapNotNull {
         if (container && isRewardHeading(it)) return@mapNotNull null
@@ -131,6 +133,48 @@ internal fun AccessibilityNodeInfo.controlRisk(composer: Boolean, confirm: Boole
             draftDelete && isDraftDeleteLabel(it), editOk, publishCtx && isPublishLabel(it))
     }.maxOrNull()
     return if (!isEnabled && (isClickable || field)) maxOf(ControlRisk.INCOMPLETE, risk ?: ControlRisk.INCOMPLETE) else risk
+}
+
+// ---- beta.47: dialog context from the already-walked observation (no live node IPC) -------------
+// Walking node.parent/node.getChild synchronously inside the action check could block for minutes
+// on a busy WebView. The observation already holds every walked node under its path, so the
+// ancestor subtrees are read from that snapshot instead.
+internal fun nodeAncestorPaths(id: String): List<String> {
+    val out = ArrayList<String>()
+    var cut = id
+    while (cut.isNotEmpty()) {
+        out.add(cut)
+        cut = cut.substringBeforeLast('.', "")
+    }
+    return out
+}
+internal fun Observation.ancestorPaths(id: String): List<String> = nodeAncestorPaths(id)
+
+internal fun Observation.subtreeTexts(id: String, limit: Int = 140): List<String> {
+    val out = ArrayList<String>()
+    for ((path, node) in nodes) {
+        if (out.size >= limit) break
+        if (path != id && !path.startsWith("$id.")) continue
+        node.paneTitle?.toString()?.takeIf { it.isNotBlank() }?.let(out::add)
+        node.text?.toString()?.takeIf { it.isNotBlank() }?.let(out::add)
+        node.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let(out::add)
+    }
+    return out
+}
+
+internal fun Observation.confirmPromptAround(id: String): Boolean {
+    for (ancestor in ancestorPaths(id).take(12)) {
+        if (subtreeTexts(ancestor).any { finalConfirmPrompt.containsMatchIn(it) }) return true
+    }
+    return false
+}
+
+internal fun Observation.editDialogContextAround(id: String): List<String> {
+    for (ancestor in ancestorPaths(id).take(14)) {
+        val texts = subtreeTexts(ancestor)
+        if (texts.any { editDialogCue.containsMatchIn(it) }) return texts
+    }
+    return emptyList()
 }
 
 // Texts of this node's subtree (capped, for dialog context checks only).
@@ -318,10 +362,12 @@ private fun Observation.buttonGuard(selected: ClickControl, chrome: List<String>
     val confirm = confirmPrompts(chrome)
     val composer = publishLabel.matches(caption) && allowsPublishConfirmation(chrome)
     val branch = nodes.filterKeys { it == selected.id || it.startsWith(selected.id + ".") }.values
+    val editContext = if (allowEditConfirm && isEditConfirmLabel(caption)) editDialogContextAround(selected.id) else null
     val editOk = allowEditConfirm && isEditConfirmLabel(caption) &&
-        (nodes[selected.id]?.editDialogConfirmAllowed(pkg) == true || branch.any { it.editDialogConfirmAllowed(pkg) })
+        editDialogConfirmAllowed(pkg, editContext.orEmpty(), caption)
+    val promptContext = confirmPromptAround(selected.id)
     val finalPublish = publishPanelOpen(chrome)
-    return (branch.mapNotNull { it.controlRisk(composer, confirm, reward, draftDelete, editOk, finalPublish) } +
+    return (branch.mapNotNull { it.controlRisk(composer, confirm, reward, draftDelete, editOk, finalPublish, promptContext, editContext) } +
         listOfNotNull(buttonRisk(caption, confirm, reward, composer, draftDelete && isDraftDeleteLabel(caption), editOk, finalPublish && isPublishLabel(caption)))).maxOrNull()
 }
 
@@ -387,11 +433,12 @@ internal fun Observation.operatorNeedsOwner(action: JSONObject, label: String?):
         "TYPE_AT_POINT" -> !bodyImeAllowed
         "ENTER" -> !bodyImeAllowed
         "TYPE_BODY", "DELETE_CHARS", "REPLACE_TEXT", "KEY", "MOVE_CURSOR", "SELECT_TEXT", "SELECT_RANGE" -> cursorBody == null
-        "TYPE" -> {
+        "TYPE", "TYPE_KEYS" -> {
             val field = nodes[id] ?: return true
             if (id == bodyAnchor?.id) return false
             val hints = listOfNotNull(field.hintText, field.contentDescription?.takeUnless { it == field.text }, field.viewIdResourceName?.substringAfterLast('/'))
-            !field.isInputField() || !field.isEnabled || field.isPassword || !field.supportsSetText() ||
+            !field.isInputField() || !field.isEnabled || field.isPassword ||
+                (action.getString("type") == "TYPE" && !field.supportsSetText()) ||
                 hints.any { fieldRisk.containsMatchIn(it) || protectedLabel(it) }
         }
         "CLICK" -> {

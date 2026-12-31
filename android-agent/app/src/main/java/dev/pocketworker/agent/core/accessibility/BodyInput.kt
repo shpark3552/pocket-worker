@@ -42,10 +42,14 @@ internal suspend fun AgentAccessibilityService.useFocusedBody(
     val original = source.nodes.getValue(id)
     val anchor = source.bodyAnchor?.takeIf { it.id == id } ?: throw ScreenChanged()
     useBodyConnection(source, text, verifyOnly, { anchor.marked }, activate) { root, _, _ ->
-        var focused = root.focusInputNow()
+        val focused = root.focusInputNow()
         if (focused == null || focused.isPassword || focused.titleField()) return@useBodyConnection false
-        while (focused != null && focused != original) focused = focused.parent
-        focused != null
+        // beta.47: climbing node.parent is a synchronous accessibility IPC; bound it.
+        AccessibilityIpc.orNull("focus_parent", 1_500L) {
+            var cut: AccessibilityNodeInfo? = focused
+            while (cut != null && cut != original) cut = cut.parent
+            cut != null
+        } == true
     }
 }
 

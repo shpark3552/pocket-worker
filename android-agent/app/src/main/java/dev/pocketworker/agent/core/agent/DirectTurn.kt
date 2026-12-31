@@ -151,6 +151,13 @@ internal class DirectTurn(private val view: Observation, private val app: String
                 if (type=="TYPE") out.put("text",raw.getString("text"))
                 if (type=="TYPE") R.string.direct_type else R.string.direct_click
             }
+            "TYPE_KEYS" -> {
+                // beta.47: keyboard-typed field text (chip/tag separators).
+                val id = raw.getString("nodeId")
+                require(phoneApps != null && inApp && controls[id]?.first == "field")
+                out.put("type","TYPE_KEYS").put("nodeId",id).put("text",raw.getString("text"))
+                R.string.direct_type_keys
+            }
             "SCROLL" -> { require(inApp); out.put("type",type).put("dir",raw.getString("dir")); R.string.direct_scroll }
             "BACK" -> { require(inApp); out.put("type",type); R.string.direct_back }
             "REFRESH" -> { out.put("type","WAIT").put("ms",100); R.string.direct_refresh }
