@@ -70,6 +70,9 @@ interface AgentDevice {
     suspend fun prepareDisplay(commandId: String, deadline: Long) {}
     suspend fun selectApps(commandId: String, ownerText: String, continuation: Boolean): Map<String, String>
     suspend fun selectPhoneApps(commandId: String, operator: Boolean = false): Map<String, String> = emptyMap()
+    // beta.49: the scope as it is right now — a picker package adopted at run time (an OEM photo
+    // picker whose window was in front) joins it mid-session, so the turn has to read it live.
+    fun scopeApps(): Map<String, String> = emptyMap()
     suspend fun openAndConfirm(packageName: String, checkActive: () -> Unit): Boolean
     suspend fun releaseApps(commandId: String)
     fun unlocked()
@@ -130,7 +133,6 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
     @Volatile private var lastEvent = 0L
     private data class Navigation(val source: String, val waitUntil: Long)
     @Volatile private var lastNavigation: Navigation? = null
-    private val protectedText = Regex("비밀번호|본인\\s*인증|일회용\\s*(번호|코드)|인증\\s*번호|보안\\s*키패드|보안문자|로봇이 아닙니다|captcha|\\bpassword\\b|passcode|one.time.(password|code)|verification code|security code|카드\\s*번호|card number", RegexOption.IGNORE_CASE)
     private val privateControls = Regex("""Delegate Access Token|External AI Bridge|(?:AI|피클) 연결 링크 복사|Copy (?:temporary )?agent link|Copy Pickle connection link|관리자 비밀번호|administrator password|복구 코드|recovery codes?|access token|api key|기기 페어링 코드|pairing code|pwd1\.[A-Za-z0-9_-]{12,}""", RegexOption.IGNORE_CASE)
     private val risky = Regex("결제|송금|이체|구매|주문|탈퇴|삭제|보내기|전송|등록|구독|신청|동의|승인|허용|확정|확인|제출|예약|공유|purchase|buy|pay|send|delete|transfer|confirm|submit|approve|authorize|consent|allow|place order|checkout|withdraw|subscribe|remove account", RegexOption.IGNORE_CASE)
     private val price = Regex("""(?:\d[\d,.]*\s*원|[₩$€£]\s*\d)""")
@@ -187,8 +189,16 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
             return
         }
         targets = apps
-        applyServiceInfo(info.apply { packageNames = apps.keys.ifEmpty { setOf(packageName) }.toTypedArray() })
+        // beta.49: keep the interactive-window list (the photo picker bottom sheet is found there)
+        // and views the app marked as not important for accessibility.
+        info.packageNames = apps.keys.ifEmpty { setOf(packageName) }.toTypedArray()
+        info.flags = info.flags or requiredServiceFlags()
+        applyServiceInfo(info)
     }
+    private fun requiredServiceFlags(): Int = AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
+        AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
+        AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+    override fun scopeApps(): Map<String, String> = targets
     override suspend fun selectApps(commandId: String, ownerText: String, continuation: Boolean) = withContext(Dispatchers.Main.immediate) {
         if (serviceInfo == null) throw ManualAction(R.string.enable_service)
         val installed = NamedApps.installed(this@AgentAccessibilityService)
@@ -202,7 +212,17 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
     }
     override suspend fun selectPhoneApps(commandId: String, operator: Boolean) = withContext(Dispatchers.Main.immediate) {
         if (serviceInfo == null) throw ManualAction(R.string.enable_service)
-        val installed = NamedApps.installed(this@AgentAccessibilityService, phone = true)
+        // beta.49: pickers adopted at run time in an earlier session come back with the scope; the
+        // listed ones come from the package manager, and the package-name lookups stay guarded.
+        val learned = rememberedPickers()
+        NamedApps.learned = learned
+        val installed = LinkedHashMap(NamedApps.installed(this@AgentAccessibilityService, phone = true))
+        for ((pkg, label) in learned) if (pkg !in installed) installed[pkg] = label
+        val pickers = installed.filterKeys { NamedApps.isPickerPackage(it) }
+        val pickerFields = ArrayList<Pair<String, Any?>>()
+        pickerFields.add("count" to pickers.size)
+        pickers.keys.take(8).forEachIndexed { index, name -> pickerFields.add("w$index" to name) }
+        DiagLog.record("pickers_ready", *pickerFields.toTypedArray())
         if (scopedCommand != commandId) { lastCursorBody = null; rememberedCursorBody = null; pointerFrame = null }
         scopedCommand = commandId
         phoneOperator = operator
@@ -276,17 +296,26 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
         while (SystemClock.elapsedRealtime() - lastEvent < 200 && SystemClock.elapsedRealtime() - start < 1800) delay(100)
     }
 
-    internal fun safePreviewWindow(root: AccessibilityNodeInfo, pkg: String, budget: ObserveBudget? = null): Boolean {
+    internal fun safePreviewWindow(root: AccessibilityNodeInfo, pkg: String, budget: ObserveBudget? = null, auxiliary: Boolean = false): Boolean {
         var remaining = 2400
+        val browser = isWebBrowserPackage(pkg)
         fun check(node: AccessibilityNodeInfo, depth: Int): Boolean {
             if (--remaining < 0 || depth > 52 || node.packageName?.toString() != pkg) return false
             if (budget != null && budget.expired()) return false
             if (!node.isVisibleToUser) return true
             val text = listOfNotNull(if (node.isInputField()) null else node.text, node.contentDescription, node.hintText, node.viewIdResourceName, node.paneTitle).joinToString(" ")
-            // beta.46: only a password/OTP input or a clickable control with a sensitive label makes the
-            // screen sensitive; article text that merely mentions a password or 인증 is page content.
-            val sensitiveNode = node.isPassword || node.isInputField() || node.isClickable || node.isCheckable
-            if (node.isPassword || sensitiveNode && (protectedText.containsMatchIn(text) || privateControls.containsMatchIn(text)) || hasProtectedEditorContext(text)) return false
+            // beta.46: only a password/OTP input or a control with a sensitive label makes the screen
+            // sensitive; article text that merely mentions a password or 인증 is page content.
+            // beta.49: the same per-node verdict as the walk — a browser popup row (autofill) is
+            // skipped, a real password field or credential input still blocks the preview.
+            val verdict = sensitiveVerdict(
+                password = node.isPassword, inputField = node.isInputField(), clickable = node.isClickable, checkable = node.isCheckable,
+                inAuxWindow = auxiliary, inImeWindow = false, web = browser, browser = browser,
+                credentialWord = credentialWords.containsMatchIn(text), challengeWord = challengeWords.containsMatchIn(text),
+                privateControl = privateControls.containsMatchIn(text))
+            if (verdict == SensitiveVerdict.BLOCK) return false
+            if (verdict == SensitiveVerdict.SKIP) return true
+            if (hasProtectedEditorContext(text)) return false
             return (0 until node.childCount).all { i -> node.getChild(i)?.let { check(it, depth + 1) } == true }
         }
         return check(root, 0)
@@ -305,6 +334,128 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
 
     internal fun windowRootNow(window: AccessibilityWindowInfo, timeoutMs: Long = ROOT_TIMEOUT_MS): AccessibilityNodeInfo? =
         AccessibilityIpc.orNull("window_root", timeoutMs) { window.root }
+
+    // ---- beta.49: window scan of the allowed scope, picker adoption, window diagnostics ----------
+
+    private data class PickedWindow(val root: AccessibilityNodeInfo, val pkg: String, val window: AccessibilityWindowInfo, val type: Int)
+    private class WindowScan(val windows: List<AccessibilityWindowInfo>, val roots: Map<Int, AccessibilityNodeInfo>, val candidates: List<WindowCandidate>)
+
+    private fun windowKind(type: Int): Int = when (type) {
+        AccessibilityWindowInfo.TYPE_APPLICATION -> WindowKinds.APPLICATION
+        AccessibilityWindowInfo.TYPE_INPUT_METHOD -> WindowKinds.INPUT_METHOD
+        AccessibilityWindowInfo.TYPE_SYSTEM -> WindowKinds.SYSTEM
+        AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY -> WindowKinds.ACCESSIBILITY_OVERLAY
+        AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER -> WindowKinds.SPLIT_SCREEN_DIVIDER
+        else -> WindowKinds.OTHER
+    }
+
+    private fun scanWindows(windows: List<AccessibilityWindowInfo>): WindowScan {
+        val roots = LinkedHashMap<Int, AccessibilityNodeInfo>()
+        val candidates = windows.map { w ->
+            val r = runCatching { windowRootNow(w) }.getOrNull()
+            if (r != null) roots[w.id] = r
+            WindowCandidate(w.id, w.type == AccessibilityWindowInfo.TYPE_APPLICATION, w.layer, w.isFocused,
+                Rect().also(w::getBoundsInScreen).isEmpty, active = w.isActive, hasRoot = r != null,
+                pkg = r?.packageName?.toString().orEmpty(), type = windowKind(w.type))
+        }
+        return WindowScan(windows, roots, candidates)
+    }
+
+    private fun pickAllowedWindow(scan: WindowScan, apps: Map<String, String>): PickedWindow? {
+        for (id in fallbackWindowOrder(scan.candidates, apps.keys)) {
+            val candidate = scan.candidates.firstOrNull { it.id == id } ?: continue
+            val window = scan.windows.firstOrNull { it.id == id } ?: continue
+            val r = scan.roots[id] ?: continue
+            if (candidate.pkg in apps) return PickedWindow(r, candidate.pkg, window, candidate.type)
+        }
+        return null
+    }
+
+    private fun recordWindows(event: String, candidates: List<WindowCandidate>) {
+        val fields = ArrayList<Pair<String, Any?>>()
+        fields.add("count" to candidates.size)
+        windowDump(candidates).forEachIndexed { index, line -> fields.add("w$index" to line) }
+        DiagLog.record(event, *fields.toTypedArray())
+    }
+
+    private fun collectLabels(root: AccessibilityNodeInfo): List<String> = AccessibilityIpc.orNull("picker_labels", 1_200L) {
+        val out = ArrayList<String>()
+        var visited = 0
+        fun walk(n: AccessibilityNodeInfo, depth: Int) {
+            if (visited >= 60 || depth > 8 || out.size >= 30) return
+            visited++
+            n.text?.toString()?.takeIf { it.isNotBlank() }?.let { out.add(it.take(80)) }
+            n.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let { out.add(it.take(80)) }
+            for (i in 0 until n.childCount) n.getChild(i)?.let { walk(it, depth + 1) }
+        }
+        runCatching { walk(root, 0) }
+        out
+    } ?: emptyList()
+
+    private fun pickerPrefs() = getSharedPreferences("pocket_worker_pickers", MODE_PRIVATE)
+
+    private fun rememberedPickers(): Map<String, String> = runCatching {
+        pickerPrefs().all.mapNotNull { entry ->
+            val key = entry.key ?: return@mapNotNull null
+            if (!key.startsWith("pkg:")) return@mapNotNull null
+            val label = entry.value as? String ?: return@mapNotNull null
+            key.removePrefix("pkg:") to label
+        }.toMap()
+    }.getOrDefault(emptyMap())
+
+    private fun rememberPicker(pkg: String, label: String) {
+        runCatching { pickerPrefs().edit().putString("pkg:$pkg", label).apply() }
+    }
+
+    /**
+     * beta.49: with packageNames restricted, a window of a package outside the scope cannot be seen
+     * at all (rootInActiveWindow is null, getWindows() does not list it). For an instant the
+     * restriction is lifted and every window is written to the diagnostic log (package, type, root,
+     * focus, active, layer). Then either the front window already belongs to the scope (it was only
+     * hidden from the restricted list — its root is returned) or a picker-like window of a package
+     * the scope does not know (an OEM photo picker, the GMS backport picker, the system resolver) is
+     * in front and its package is adopted into the phone-operator scope. The walk itself still
+     * reads only packages in `targets`.
+     */
+    private class WideLook(val root: AccessibilityNodeInfo?, val pkg: String, val adopted: Map<String, String>?)
+
+    private fun wideLook(apps: Map<String, String>): WideLook? {
+        val base = serviceInfo ?: return null
+        val narrowed = apps.keys.ifEmpty { setOf(packageName) }.toTypedArray()
+        base.packageNames = emptyArray()
+        if (!applyServiceInfo(base)) return null
+        try {
+            val all = AccessibilityIpc.orNull("windows", WINDOWS_TIMEOUT_MS) { windows }.orEmpty()
+            val scan = scanWindows(all)
+            recordWindows("observe_all_windows", scan.candidates)
+            val already = pickAllowedWindow(scan, apps)
+            if (already != null) return WideLook(already.root, already.pkg, null)
+            val id = adoptableWindowOrder(scan.candidates, apps.keys).firstOrNull() ?: return null
+            val window = scan.windows.firstOrNull { it.id == id } ?: return null
+            val r = scan.roots[id] ?: return null
+            val adoptedPkg = r.packageName?.toString().orEmpty()
+            if (adoptedPkg.isEmpty() || adoptedPkg in apps) return null
+            val label = pickerLabelFor(adoptedPkg, collectLabels(r))
+            val kept = label in PICKER_LABELS
+            targets = LinkedHashMap(apps).apply { put(adoptedPkg, label) }
+            if (kept) {
+                NamedApps.learned = NamedApps.learned + (adoptedPkg to label)
+                rememberPicker(adoptedPkg, label)
+            }
+            restrictTo(targets)
+            DiagLog.record("picker_adopted", "pkg" to adoptedPkg, "label" to label, "type" to windowKind(window.type), "kept" to kept)
+            return WideLook(null, adoptedPkg, targets)
+        } finally {
+            // Nothing adopted: put the original narrowed scope back.
+            if (targets.keys == apps.keys) {
+                serviceInfo?.let { info ->
+                    info.packageNames = narrowed
+                    info.flags = info.flags or requiredServiceFlags()
+                    applyServiceInfo(info)
+                }
+            }
+        }
+    }
 
     private class ObserveState {
         val items = ArrayList<JSONObject>()
@@ -331,8 +482,12 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
 
     private inner class TreeWalk(
         private val pkg: String, private val directPhone: Boolean, private val budget: ObserveBudget,
-        private val state: ObserveState, private val publish: () -> Unit
+        private val state: ObserveState, private val publish: () -> Unit,
+        // beta.49: an extra window of the same app (a popup, an autofill list) is treated with
+        // more leniency by the sensitive guard; a keyboard window is never the page.
+        private val auxiliary: Boolean = false, private val imeWindow: Boolean = false
     ) {
+        private val browser = isWebBrowserPackage(pkg)
         private var limitVisited = 0; private var limitNodes = 0; private var limitChars = 0; private var limitRaw = 0
         // beta.46: after the summary budget is full, keep collecting real controls (buttons, inputs)
         // -- for example the controls of Chrome's open publish panel -- instead of dropping them.
@@ -362,10 +517,34 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
             val rid = n.viewIdResourceName.orEmpty().takeLast(96)
             val hint = n.hintText?.toString().orEmpty().take(120)
             val metadata = listOf(desc, rid, hint, n.paneTitle?.toString().orEmpty(), if (n.isInputField()) "" else label).joinToString(" ")
-            val sensitiveNode = n.isPassword || n.isInputField() || n.isClickable || n.isCheckable
-            if (n.isPassword || sensitiveNode && (protectedText.containsMatchIn(metadata) || (phoneScope && privateControls.containsMatchIn(metadata)))) {
-                enableComposerIme(false)
-                throw ManualAction(R.string.sensitive_screen)
+            // beta.49: per-node verdict. BLOCK cancels the observation (a password field, a credential
+            // input, an identity-verification or captcha control, a private agent secret); SKIP leaves
+            // only that node (and its children) out — a browser's autofill popup row while the
+            // keyboard is up is browser UI, not the page, and must not cancel the whole screen.
+            if (n.isPassword || n.isInputField() || n.isClickable || n.isCheckable) {
+                val credentialHit = credentialWords.containsMatchIn(metadata)
+                val challengeHit = challengeWords.containsMatchIn(metadata)
+                val privateHit = phoneScope && privateControls.containsMatchIn(metadata)
+                val verdict = sensitiveVerdict(n.isPassword, n.isInputField(), n.isClickable, n.isCheckable,
+                    inAuxWindow = auxiliary, inImeWindow = imeWindow, web = web, browser = browser,
+                    credentialWord = credentialHit, challengeWord = challengeHit, privateControl = privateHit)
+                if (verdict != SensitiveVerdict.ALLOW) {
+                    val hit = (if (challengeHit) challengeWords else if (credentialHit) credentialWords else privateControls)
+                        .find(metadata)?.value?.take(30).orEmpty()
+                    val why = when { n.isPassword -> "password"; challengeHit -> "challenge"; credentialHit -> "credential"; else -> "private" }
+                    val note = arrayOf<Pair<String, Any?>>(
+                        "pkg" to pkg, "why" to why, "hit" to hit,
+                        "cls" to className.substringAfterLast('.').take(40), "rid" to rid.substringAfterLast('/').take(48),
+                        "flags" to "in=${if (n.isInputField()) 1 else 0},cl=${if (n.isClickable) 1 else 0},ck=${if (n.isCheckable) 1 else 0},aux=${if (auxiliary) 1 else 0},ime=${if (imeWindow) 1 else 0},web=${if (web) 1 else 0}",
+                        "depth" to depth, "win" to n.windowId)
+                    if (verdict == SensitiveVerdict.SKIP) {
+                        DiagLog.record("guard_skip", *note)
+                        return
+                    }
+                    DiagLog.record("guard_sensitive", *note)
+                    enableComposerIme(false)
+                    throw ManualAction(R.string.sensitive_screen)
+                }
             }
             // Every label of the raw tree is kept (up to rawLimit) separate from the summary budget, so
             // a check like the draft-cleanup allowance never depends on a cut-off summary.
@@ -473,27 +652,58 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
     }
 
     private fun observeWalk(
-        observationId: String, previousBody: CursorBody?, apps: Map<String, String>, directPhone: Boolean,
+        observationId: String, previousBody: CursorBody?, initialApps: Map<String, String>, directPhone: Boolean,
         publish: (PartialObservation) -> Unit
     ): Observation {
         unlocked()
         if (Build.VERSION.SDK_INT >= 33) clearCache()
-        var root = rootInActiveWindow
-        var pkg = root?.packageName?.toString().orEmpty()
-        if (root == null || pkg.isEmpty()) {
-            // beta.48: while a system file or photo picker is coming up, rootInActiveWindow can be
-            // missing for a moment (pkg ""). Take the focused/top application window of an allowed
-            // app from the window list instead of reporting an empty screen.
-            val windowList = AccessibilityIpc.orNull("windows", WINDOWS_TIMEOUT_MS) { windows }.orEmpty()
-            val order = fallbackWindowOrder(windowList.map {
-                WindowCandidate(it.id, it.type == AccessibilityWindowInfo.TYPE_APPLICATION, it.layer, it.isFocused,
-                    Rect().also(it::getBoundsInScreen).isEmpty)
-            })
-            for (id in order) {
-                val window = windowList.firstOrNull { it.id == id } ?: continue
-                val candidate = windowRootNow(window) ?: continue
-                val candidatePkg = candidate.packageName?.toString().orEmpty()
-                if (candidatePkg in apps) { root = candidate; pkg = candidatePkg; break }
+        var apps = initialApps
+        var root: AccessibilityNodeInfo?
+        var pkg: String
+        var picked: PickedWindow? = null
+        // beta.49: a picker's bottom sheet or a system overlay can be the front window while
+        // rootInActiveWindow is null or belongs to a package outside the scope. Every visible window
+        // of the scope is a candidate (not only TYPE_APPLICATION; system windows too), focused
+        // first, then active, then topmost layer. A picker sliding up can take a few frames to show
+        // its root, so the look is repeated up to three times 120 ms apart.
+        var attempt = 0
+        while (true) {
+            root = rootInActiveWindow
+            pkg = root?.packageName?.toString().orEmpty()
+            if (root != null && pkg in apps) break
+            root = null; pkg = ""
+            val scan = scanWindows(AccessibilityIpc.orNull("windows", WINDOWS_TIMEOUT_MS) { windows }.orEmpty())
+            picked = pickAllowedWindow(scan, apps)
+            if (picked != null) { root = picked.root; pkg = picked.pkg; break }
+            if (!directPhone || attempt >= 2) {
+                recordWindows("observe_windows", scan.candidates)
+                break
+            }
+            attempt++
+            SystemClock.sleep(120)
+        }
+        if ((root == null || pkg !in apps) && directPhone && phoneOperator) {
+            // beta.49: still nothing readable — look at every window once (packageNames lifted for
+            // an instant), write them to the diagnostic log, and adopt a picker window of a package
+            // the scope does not know yet (an OEM photo picker, the GMS backport picker).
+            val wide = wideLook(apps)
+            if (wide?.adopted != null) {
+                apps = wide.adopted
+                root = null; pkg = ""
+                var retry = 0
+                while (retry < 3 && (root == null || pkg !in apps)) {
+                    if (retry > 0) SystemClock.sleep(70)
+                    val again = rootNow()
+                    val againPkg = again?.packageName?.toString().orEmpty()
+                    if (again != null && againPkg in apps) { root = again; pkg = againPkg } else {
+                        val scan = scanWindows(AccessibilityIpc.orNull("windows", WINDOWS_TIMEOUT_MS) { windows }.orEmpty())
+                        val second = pickAllowedWindow(scan, apps)
+                        if (second != null) { root = second.root; pkg = second.pkg }
+                    }
+                    retry++
+                }
+            } else if (wide != null && wide.root != null && wide.pkg in apps) {
+                root = wide.root; pkg = wide.pkg
             }
         }
         if (root != null) observedTarget = scopedCommand?.takeIf { pkg in apps }?.let { it to pkg }
@@ -541,9 +751,9 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
                 if (extraRoot.packageName?.toString() != pkg) continue
                 index++
                 val prefix = "r~$index"
-                if (auxiliarySafe && !safePreviewWindow(extraRoot, pkg, budget)) auxiliarySafe = false
+                if (auxiliarySafe && !safePreviewWindow(extraRoot, pkg, budget, auxiliary = true)) auxiliarySafe = false
                 val beforeVisited = state.visited
-                TreeWalk(pkg, directPhone, budget, state, ::publishNow).run(extraRoot, prefix,
+                TreeWalk(pkg, directPhone, budget, state, ::publishNow, auxiliary = true).run(extraRoot, prefix,
                     beforeVisited + 400, state.counted + 120, state.chars + 8_000, state.rawTexts.size + 400)
                 state.auxiliaryWindows.add(window.id)
                 state.windowOrder[prefix] = window.layer
@@ -704,18 +914,22 @@ class AgentAccessibilityService : AccessibilityService(), AgentDevice {
     }
 
     private fun foregroundPackage(): String? {
-        // beta.48: rootInActiveWindow can be empty for a moment while a system picker window comes
-        // up; fall back to the focused application window of the same allowed scope.
-        val root = rootNow() ?: currentWindows()
-            .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isFocused }
-            .maxByOrNull { it.layer }?.let { windowRootNow(it) } ?: return null
+        // beta.49: rootInActiveWindow can be empty for a moment while a picker bottom sheet or
+        // another window of the scope is coming up; fall back to the focused / active / topmost
+        // window of the allowed scope from the window list.
+        rootNow()?.let { root ->
+            return try { root.packageName?.toString() } finally { if (Build.VERSION.SDK_INT < 33) root.recycle() }
+        }
+        val picked = pickAllowedWindow(scanWindows(currentWindows()), targets) ?: return null
+        val root = picked.root
         return try { root.packageName?.toString() } finally { if (Build.VERSION.SDK_INT < 33) root.recycle() }
     }
 
-    // beta.48: the active root is taken from the window being operated on when rootInActiveWindow is
-    // briefly empty (a system file/photo picker opening or closing over the app).
+    // beta.49: the active root is taken from the window being operated on when rootInActiveWindow is
+    // briefly empty (a system file/photo picker opening or closing over the app) — any window kind
+    // of that id except the keyboard.
     private fun allowedWindowRoot(pkg: String, windowId: Int): AccessibilityNodeInfo? {
-        val window = currentWindows().firstOrNull { it.id == windowId && it.type == AccessibilityWindowInfo.TYPE_APPLICATION } ?: return null
+        val window = currentWindows().firstOrNull { it.id == windowId && it.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD } ?: return null
         val root = windowRootNow(window) ?: return null
         return root.takeIf { it.packageName?.toString() == pkg }
     }

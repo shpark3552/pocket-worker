@@ -42,7 +42,11 @@ object DiagLog {
         "nodes", "visited", "chars", "truncated", "timedOut", "web", "hard", "pkg", "label", "draft", "draftReason",
         "listCue", "primary", "prompt", "payment", "texts", "fromLen", "toLen", "startAbs", "endAbs", "windowLen",
         "caret", "attempts", "exc", "msg", "src", "bounds", "risk", "live", "layoutOnly", "allowed", "count",
-        "before", "after", "version", "reads", "fromCount", "toCount", "pkgCount"
+        "before", "after", "version", "reads", "fromCount", "toCount", "pkgCount",
+        // beta.49: window list of an observation that had no readable root (w0..w7), the sensitive
+        // guard's decision (why / hit / cls / rid / flags / depth / win) and the adopted picker.
+        "w0", "w1", "w2", "w3", "w4", "w5", "w6", "w7",
+        "why", "hit", "cls", "rid", "flags", "depth", "win"
     )
     private val ring = DiagRing(LIMIT)
     private val lock = Any()

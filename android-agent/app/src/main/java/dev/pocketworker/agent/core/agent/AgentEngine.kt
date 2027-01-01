@@ -129,6 +129,9 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
     }
 
     private suspend fun nextDirect(service: AgentDevice, view: Observation, apps: Map<String, String>): JSONObject {
+        // beta.49: a picker package adopted at run time (an OEM photo picker in front) is in the
+        // service's scope now, though the session started with the map read before it.
+        val liveApps = service.scopeApps().ifEmpty { apps }
         // beta.47: building the turn reads the observed nodes (anchors, editor controls, pointer
         // availability). It runs as one guarded call so a stuck node getter ends the turn with a
         // fresh observation instead of freezing the session.
@@ -136,11 +139,11 @@ class AgentEngine(private val store: SecureStore, private val command: JSONObjec
             (try { AccessibilityIpc.call("pointer_ready", TURN_TIMEOUT_MS) { service.pointerAvailable(view) } }
              catch (e: AccessibilityIpc.HardTimeout) { false })
         val turn = try {
-            AccessibilityIpc.call("turn", TURN_TIMEOUT_MS) { DirectTurn(view, if (phoneControl) null else apps.keys.single(), apps.takeIf { phoneControl }, pointAtBody = canPoint) }
+            AccessibilityIpc.call("turn", TURN_TIMEOUT_MS) { DirectTurn(view, if (phoneControl) null else apps.keys.single(), liveApps.takeIf { phoneControl }, pointAtBody = canPoint) }
         } catch (e: AccessibilityIpc.HardTimeout) { throw ScreenChanged("turn timeout: " + e.label) }
         val until = if (persistentDirect) null else android.os.SystemClock.elapsedRealtime() +
             (if (directSession) DIRECT_TURN_WAIT_MS else 180_000L)
-        val status = directRetryHint ?: t(R.string.direct_ready,directApp ?: apps[view.pkg] ?: t(R.string.direct_phone))
+        val status = directRetryHint ?: t(R.string.direct_ready,directApp ?: liveApps[view.pkg] ?: t(R.string.direct_phone))
         val screen = try { AccessibilityIpc.call("turn_packet", TURN_TIMEOUT_MS) { turn.packet() } }
             catch (e: AccessibilityIpc.HardTimeout) { throw ScreenChanged("turn_packet timeout: " + e.label) }
         val pointer = canPoint && screen.optBoolean("inApp")

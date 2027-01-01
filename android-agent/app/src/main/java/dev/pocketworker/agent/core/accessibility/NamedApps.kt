@@ -18,16 +18,27 @@ internal object NamedApps {
     // normal app list never contains them. A phone-operator session adds the installed ones to its
     // allowed packages so the picker screen can be read and tapped (choose a file or photo, confirm,
     // go back), and never offers them as apps to open.
+    // beta.49: the Android Photo Picker that Chrome opens on the tablet is the new "사진 | 컬렉션"
+    // bottom sheet (com.google.android.photopicker / com.google.android.providers.media.module on
+    // Google builds, Samsung's own picker on One UI, the AOSP media provider on AOSP builds).
+    // Every name the picker can carry is listed; the installed ones join a phone-operator scope.
     val pickers: Map<String, String> = linkedMapOf(
         "com.google.android.documentsui" to "파일 선택",
         "com.android.documentsui" to "파일 선택",
         "com.google.android.providers.media.module" to "사진 선택",
         "com.android.providers.media.module" to "사진 선택",
+        "com.android.providers.media" to "사진 선택",
+        "com.samsung.android.providers.media.module" to "사진 선택",
+        "com.google.android.photopicker" to "사진 선택",
         "com.android.photopicker" to "사진 선택",
+        "com.samsung.android.photopicker" to "사진 선택",
         "com.sec.android.gallery3d" to "갤러리",
         "com.samsung.android.gallery.provider" to "사진 선택"
     )
-    fun isPickerPackage(pkg: String) = pkg in pickers
+    // Packages adopted at run time (an OEM picker package this build does not name). They behave
+    // like the listed pickers: observed while in front, never offered as an app to open.
+    @Volatile var learned: Map<String, String> = emptyMap()
+    fun isPickerPackage(pkg: String) = pkg in pickers || pkg in learned
     fun installedPickers(context: Context): Map<String, String> {
         val pm = context.packageManager
         return pickers.filterKeys { pkg -> runCatching { pm.getApplicationInfo(pkg, 0) }.isSuccess }
@@ -64,8 +75,8 @@ internal object NamedApps {
     }
 
     fun chooser(apps: Map<String,String>): List<String> {
-        // beta.48: a system picker is never an app to open; it appears only while a page's file
-        // input has handed the screen to it.
+        // a system picker (listed or adopted at run time) is never an app to open; it appears only
+        // while a page's file input has handed the screen to it.
         val openable = apps.filterKeys { !isPickerPackage(it) }
         val counts = openable.flatMap { (pkg,label) -> (aliases[pkg].orEmpty() + label + pkg).map(::normalized).distinct() }
             .groupingBy { it }.eachCount()
